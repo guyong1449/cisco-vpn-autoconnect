@@ -1097,36 +1097,20 @@ function Write-CiscoVpnBlockerReport {
 }
 
 function Invoke-VpnCliDisconnectQuiet {
-    # Do not use "disconnect | vpncli -s" — that spawns a vpncli that often stays running.
     if (-not (Test-Path $VpnCliPath)) { return }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $VpnCliPath
-    $psi.Arguments = "-s"
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $proc = $null
     try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        Start-Sleep -Seconds 2
-        $proc.StandardInput.WriteLine("disconnect")
-        $proc.StandardInput.WriteLine("exit")
-        $proc.StandardInput.Flush()
-        if (-not $proc.WaitForExit(5000)) { $proc.Kill() }
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
+        $result = Invoke-VpnCliCmdPipe -Steps @(
+            @{ Line = 'disconnect'; DelayMs = 500 }
+            @{ Line = 'exit'; DelayMs = 0 }
+        ) -MaxWaitSeconds 15
         if ($env:VPN_DEBUG -eq '1') {
-            $disconnectOutput = @($stdout, $stderr) -join "`n"
+            $disconnectOutput = [string]$result.Output
             if ($disconnectOutput.Trim()) {
                 Write-Host "--- vpncli disconnect output ---" -ForegroundColor DarkGray
                 Write-Host $disconnectOutput -ForegroundColor DarkGray
             }
         }
-    } catch {
-        if ($proc -and -not $proc.HasExited) { $proc.Kill() }
-    }
+    } catch { }
 }
 
 # Cisco GUI or another vpncli holds the VPN subsystem; CLI connect fails until they are closed.
@@ -1238,7 +1222,7 @@ function Get-VpnStatus {
     Write-CiscoVpnBlockerReport
 }
 
-# vpn-connect helpers: prompt-driven vpncli session (reads stdout, responds to prompts)
+# vpn-connect helpers: group selection and DUO input
 function Get-VpnGroupSelection {
     param(
         $Config,
@@ -1770,11 +1754,13 @@ function Get-VpnSessionStats {
         $proc.StandardInput.WriteLine("stats")
         $proc.StandardInput.WriteLine("exit")
         $proc.StandardInput.Flush()
-        if (-not $proc.WaitForExit(10000)) {
+        try { $proc.StandardInput.Close() } catch { }
+        if (-not $proc.WaitForExit(5000)) {
             try { $proc.Kill() } catch { }
+            try { [void]$proc.WaitForExit(2000) } catch { }
         }
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
+        $stdout = Read-VpnCliProcessStreamBounded -Reader $proc.StandardOutput -MaxMs 1500
+        $stderr = Read-VpnCliProcessStreamBounded -Reader $proc.StandardError -MaxMs 1500
         $output = "$stdout`n$stderr"
 
         $stats = @{
@@ -2175,6 +2161,398 @@ function Send-VpnCliLineIfAlive {
     }
 }
 
+function Add-VpnCmdPipeDelay {
+    param(
+        [System.Collections.Generic.List[string]]$Parts,
+        [int]$DelayMs
+    )
+    if ($DelayMs -le 0) { return }
+    if ($DelayMs -lt 1000) {
+        [void]$Parts.Add("ping 127.0.0.1 -n 1 -w $DelayMs >nul")
+        return
+    }
+    $pingCount = [Math]::Max(2, [int][Math]::Ceiling($DelayMs / 1000.0) + 1)
+    [void]$Parts.Add("ping 127.0.0.1 -n $pingCount >nul")
+}
+
+function Add-VpnCmdPipeWaitForMfaFlag {
+    param(
+        [System.Collections.Generic.List[string]]$Parts,
+        [string]$FlagPath,
+        [int]$PollMs = 200,
+        [int]$MaxWaitMs = 15000
+    )
+    $label = 'mfa' + ([Guid]::NewGuid().ToString('n').Substring(0, 8))
+    $maxTicks = [Math]::Max(1, [int][Math]::Ceiling($MaxWaitMs / [double]$PollMs))
+    [void]$Parts.Add('setlocal EnableDelayedExpansion')
+    [void]$Parts.Add('set MFA_TICKS=0')
+    [void]$Parts.Add(":wait_${label}")
+    [void]$Parts.Add("if exist `"$FlagPath`" goto after_${label}")
+    [void]$Parts.Add("ping 127.0.0.1 -n 1 -w $PollMs >nul")
+    [void]$Parts.Add('set /a MFA_TICKS+=1')
+    [void]$Parts.Add("if !MFA_TICKS! GEQ $maxTicks goto after_${label}")
+    [void]$Parts.Add("goto wait_${label}")
+    [void]$Parts.Add(":after_${label}")
+}
+
+function Test-VpnCliOutputHasMfaMenu {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    if ($Text -match '(?is)(duo|push|passcode|phone call|second factor|双因素|第二因子|multi-factor|MFA)') {
+        if ($Text -match '(?im)(Answer|答：|\d+\)\s*.*push|\d+\)\s*.*Duo|\d+\)\s*.*Passcode)') {
+            return $true
+        }
+    }
+    return $Text -match '(?im)^\s*\d+\)\s*.*push'
+}
+
+function New-VpnCliCmdPipeRunner {
+    param(
+        [array]$Steps,
+        [string]$CliPath,
+        [int]$InitialDelayMs = 0
+    )
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vpn-auto-connect-" + [Guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $cmdPath = Join-Path $tempDir 'run.cmd'
+    $parts = New-Object 'System.Collections.Generic.List[string]'
+    [void]$parts.Add('@echo off')
+    Add-VpnCmdPipeDelay -Parts $parts -DelayMs $InitialDelayMs
+    [void]$parts.Add('(')
+    $mfaFlagPath = Join-Path $tempDir 'step-mfa.flag'
+    for ($i = 0; $i -lt $Steps.Count; $i++) {
+        $step = $Steps[$i]
+        $lineText = if ($null -ne $step.Line) { [string]$step.Line } else { "" }
+        if ($lineText -ne "") {
+            $lineFile = Join-Path $tempDir ("line{0}.txt" -f $i)
+            [System.IO.File]::WriteAllText($lineFile, $lineText + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+            [void]$parts.Add(('type "{0}"' -f $lineFile))
+        }
+        if ($step.WaitForMfaMenu) {
+            Add-VpnCmdPipeWaitForMfaFlag -Parts $parts -FlagPath $mfaFlagPath
+        } else {
+            Add-VpnCmdPipeDelay -Parts $parts -DelayMs ([int]$step.DelayMs)
+        }
+    }
+    [void]$parts.Add((') | "{0}" -s' -f $CliPath))
+    [System.IO.File]::WriteAllText($cmdPath, ($parts -join "`r`n"), (New-Object System.Text.UTF8Encoding $false))
+    return @{ CmdPath = $cmdPath; TempDir = $tempDir; MfaFlagPath = $mfaFlagPath }
+}
+
+function Write-VpnCliStreamSecretFile {
+    param([string]$Path, [string]$Value)
+    [System.IO.File]::WriteAllText($Path, $Value, (New-Object System.Text.UTF8Encoding $false))
+}
+
+function New-VpnCliStreamRunner {
+    param(
+        [string]$ConnectAddr,
+        [string]$GroupSel,
+        [string]$Username,
+        [string]$Password,
+        [string]$DuoInput,
+        [string]$EffectiveDuo,
+        [string]$CliPath
+    )
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vpn-auto-connect-" + [Guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    Write-VpnCliStreamSecretFile -Path (Join-Path $tempDir 'connect.txt') -Value $ConnectAddr
+    Write-VpnCliStreamSecretFile -Path (Join-Path $tempDir 'group.txt') -Value $GroupSel
+    Write-VpnCliStreamSecretFile -Path (Join-Path $tempDir 'user.txt') -Value $Username
+    Write-VpnCliStreamSecretFile -Path (Join-Path $tempDir 'pass.txt') -Value $Password
+    Write-VpnCliStreamSecretFile -Path (Join-Path $tempDir 'duo.txt') -Value $DuoInput
+
+    $mfaFlagPath = Join-Path $tempDir 'step-mfa.flag'
+    $tunnelFlagPath = Join-Path $tempDir 'tunnel-ready.flag'
+    $duoWaitMs = 50000
+    $bannerRetries = if ($EffectiveDuo -eq 'passcode') { 3 } else { 5 }
+
+    $writerPath = Join-Path $tempDir 'writer.ps1'
+    $writerContent = @"
+`$ErrorActionPreference = 'Stop'
+function Read-VpnCliValue([string]`$Path) {
+    return [System.IO.File]::ReadAllText(`$Path).TrimEnd([char]13, [char]10)
+}
+function Write-VpnCliLine([string]`$Line) {
+    `$temp = Join-Path `$dir (".emit-" + [guid]::NewGuid().ToString('n') + '.txt')
+    [System.IO.File]::WriteAllText(`$temp, `$Line + "`r`n", (New-Object System.Text.ASCIIEncoding))
+    cmd /c "type `"`$temp`""
+    Remove-Item -LiteralPath `$temp -Force -ErrorAction SilentlyContinue
+}
+function Wait-ForFlag([string]`$Path, [int]`$MaxMs, [int]`$PollMs) {
+    `$sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (`$sw.ElapsedMilliseconds -lt `$MaxMs) {
+        if (Test-Path -LiteralPath `$Path) { return `$true }
+        Start-Sleep -Milliseconds `$PollMs
+    }
+    return (Test-Path -LiteralPath `$Path)
+}
+`$dir = Split-Path -Parent `$MyInvocation.MyCommand.Path
+`$mfaFlag = '$($mfaFlagPath -replace "'", "''")'
+`$tunnelFlag = '$($tunnelFlagPath -replace "'", "''")'
+[Console]::Error.WriteLine('[1/6] Connecting to server...')
+Write-VpnCliLine ('connect ' + (Read-VpnCliValue (Join-Path `$dir 'connect.txt')))
+Start-Sleep -Milliseconds 1500
+[Console]::Error.WriteLine('[2/6] Selecting group...')
+Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'group.txt'))
+Start-Sleep -Milliseconds 500
+[Console]::Error.WriteLine('[3/6] Sending username...')
+Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'user.txt'))
+Start-Sleep -Milliseconds 500
+[Console]::Error.WriteLine('[4/6] Sending password...')
+Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'pass.txt'))
+[Console]::Error.WriteLine('[5/6] Waiting for MFA menu...')
+[void](Wait-ForFlag -Path `$mfaFlag -MaxMs 15000 -PollMs 200)
+[Console]::Error.WriteLine('[5/6] Sending DUO option...')
+Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'duo.txt'))
+[Console]::Error.WriteLine('[>>] Waiting for DUO approval...')
+[void](Wait-ForFlag -Path `$tunnelFlag -MaxMs $duoWaitMs -PollMs 300)
+if (-not (Test-Path -LiteralPath `$tunnelFlag)) {
+    [Console]::Error.WriteLine('[6/6] Accepting banner/certificate...')
+    for (`$i = 0; `$i -lt $bannerRetries; `$i++) {
+        Write-VpnCliLine 'y'
+        Start-Sleep -Seconds 1
+        if (Test-Path -LiteralPath `$tunnelFlag) { break }
+    }
+}
+Write-VpnCliLine 'exit'
+"@
+    [System.IO.File]::WriteAllText($writerPath, $writerContent, (New-Object System.Text.UTF8Encoding $false))
+
+    $runPath = Join-Path $tempDir 'run.cmd'
+    $runContent = ('@echo off' + "`r`n" +
+        'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $writerPath + '" | "' + $CliPath + '" -s')
+    [System.IO.File]::WriteAllText($runPath, $runContent, (New-Object System.Text.UTF8Encoding $false))
+
+    return @{
+        CmdPath         = $runPath
+        TempDir         = $tempDir
+        MfaFlagPath     = $mfaFlagPath
+        TunnelFlagPath  = $tunnelFlagPath
+    }
+}
+
+function Read-VpnCliProcessStreamBounded {
+    param(
+        [System.IO.StreamReader]$Reader,
+        [int]$MaxMs = 2000
+    )
+    if (-not $Reader) { return "" }
+    # Set ReadTimeout on the underlying stream so Peek() throws TimeoutException
+    # instead of blocking indefinitely when the pipe is open but idle.
+    try { $Reader.BaseStream.ReadTimeout = $MaxMs } catch { }
+    $buffer = New-Object System.Text.StringBuilder
+    $sync = New-Object object
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $MaxMs) {
+        [void](Read-VpnCliRunnerStreamChunk -Reader $Reader -Buffer $buffer -SyncRoot $sync)
+        try {
+            if ($Reader.Peek() -lt 0) { break }
+        } catch { break }
+        Start-Sleep -Milliseconds 50
+    }
+    return (Get-VpnCliRunnerStreamText -Buffer $buffer -SyncRoot $sync)
+}
+
+function Read-VpnCliRunnerStreamChunk {
+    param(
+        [System.IO.StreamReader]$Reader,
+        [System.Text.StringBuilder]$Buffer,
+        $SyncRoot,
+        [int]$ReadTimeoutMs = 50
+    )
+    if (-not $Reader) { return $false }
+    $readAny = $false
+    try {
+        # Peek() blocks forever on idle redirected pipes unless ReadTimeout is set.
+        try { $Reader.BaseStream.ReadTimeout = $ReadTimeoutMs } catch { }
+        $charBuffer = New-Object char[] 4096
+        while ($true) {
+            try {
+                if ($Reader.Peek() -lt 0) { break }
+            } catch { break }
+            $count = $Reader.Read($charBuffer, 0, $charBuffer.Length)
+            if ($count -le 0) { break }
+            $chunk = New-Object string $charBuffer, 0, $count
+            [System.Threading.Monitor]::Enter($SyncRoot)
+            try { [void]$Buffer.Append($chunk) } finally { [System.Threading.Monitor]::Exit($SyncRoot) }
+            $readAny = $true
+        }
+    } catch { }
+    return $readAny
+}
+
+function Get-VpnCliRunnerStreamText {
+    param(
+        [System.Text.StringBuilder]$Buffer,
+        $SyncRoot
+    )
+    [System.Threading.Monitor]::Enter($SyncRoot)
+    try { return $Buffer.ToString() } finally { [System.Threading.Monitor]::Exit($SyncRoot) }
+}
+
+function Stop-VpnCliRunnerProcessTree {
+    param($Process)
+    & taskkill.exe /IM vpncli.exe /F /T 2>$null | Out-Null
+    if (-not $Process -or $Process.HasExited) { return }
+    & taskkill.exe /PID $Process.Id /T /F 2>$null | Out-Null
+    try { [void]$Process.WaitForExit(3000) } catch { }
+}
+
+function Invoke-VpnCliRunnerCmd {
+    param(
+        $Runner,
+        [bool]$ShowOutput = $false,
+        [int]$PollTunnelMs = 0,
+        [int]$MaxWaitSeconds = 600,
+        [string]$CliPath = $VpnCliPath,
+        [scriptblock]$StepCallback = $null
+    )
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'cmd.exe'
+        $psi.Arguments = '/c "' + $Runner.CmdPath + '"'
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WorkingDirectory = Split-Path $CliPath -Parent
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        $stdoutBuffer = New-Object System.Text.StringBuilder
+        $stderrBuffer = New-Object System.Text.StringBuilder
+        $streamSync = New-Object object
+        $mfaFlagPath = if ($Runner.MfaFlagPath) { [string]$Runner.MfaFlagPath } else { "" }
+        $tunnelFlagPath = if ($Runner.TunnelFlagPath) { [string]$Runner.TunnelFlagPath } else { "" }
+        $mfaFlagWritten = $false
+        $tunnelFlagWritten = $false
+        $forceStopped = $false
+        $lastStepIdx = 0
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $MaxWaitSeconds) {
+            if ($PollTunnelMs -gt 0 -and (Test-VpnConnectedByIp)) {
+                if ($tunnelFlagPath -and -not $tunnelFlagWritten) {
+                    try {
+                        New-Item -Path $tunnelFlagPath -ItemType File -Force | Out-Null
+                        $tunnelFlagWritten = $true
+                    } catch { }
+                }
+                $forceStopped = $true
+                Stop-VpnCliRunnerProcessTree -Process $proc
+                break
+            }
+            # Read stderr first — step markers live there; stdout Peek() can block.
+            [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardError -Buffer $stderrBuffer -SyncRoot $streamSync)
+            [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardOutput -Buffer $stdoutBuffer -SyncRoot $streamSync)
+            # Detect step markers from writer.ps1 stderr and fire callback
+            if ($StepCallback) {
+                $stderrNow = Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync
+                $stepMatches = [regex]::Matches($stderrNow, '\[\d+/\d+\]\s*[^\r\n]+|\[\>\>\]\s*[^\r\n]+')
+                foreach ($m in $stepMatches) {
+                    $markerPos = $m.Index
+                    if ($markerPos -ge $lastStepIdx) {
+                        $lastStepIdx = $markerPos + $m.Length
+                        try { & $StepCallback $m.Value } catch { }
+                    }
+                }
+            }
+            if ($mfaFlagPath -and -not $mfaFlagWritten) {
+                $liveText = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $streamSync) +
+                    (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync)
+                if ((Test-VpnCliOutputHasMfaMenu -Text $liveText) -or (Test-VpnCliAuthFailed -Text $liveText)) {
+                    try {
+                        New-Item -Path $mfaFlagPath -ItemType File -Force | Out-Null
+                        $mfaFlagWritten = $true
+                    } catch { }
+                }
+            }
+            Start-Sleep -Milliseconds ($(if ($PollTunnelMs -gt 0) { $PollTunnelMs } else { 200 }))
+        }
+        if (-not $proc.HasExited) {
+            $forceStopped = $true
+            Stop-VpnCliRunnerProcessTree -Process $proc
+        } elseif (-not $forceStopped) {
+            [void]$proc.WaitForExit(10000)
+        }
+        [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardError -Buffer $stderrBuffer -SyncRoot $streamSync)
+        [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardOutput -Buffer $stdoutBuffer -SyncRoot $streamSync)
+        if ($forceStopped) {
+            try { $proc.StandardOutput.Close() } catch { }
+            try { $proc.StandardError.Close() } catch { }
+        } else {
+            $tailOut = Read-VpnCliProcessStreamBounded -Reader $proc.StandardOutput -MaxMs 1500
+            if ($tailOut) {
+                [System.Threading.Monitor]::Enter($streamSync)
+                try { [void]$stdoutBuffer.Append($tailOut) } finally { [System.Threading.Monitor]::Exit($streamSync) }
+            }
+            $tailErr = Read-VpnCliProcessStreamBounded -Reader $proc.StandardError -MaxMs 1500
+            if ($tailErr) {
+                [System.Threading.Monitor]::Enter($streamSync)
+                try { [void]$stderrBuffer.Append($tailErr) } finally { [System.Threading.Monitor]::Exit($streamSync) }
+            }
+        }
+
+        $output = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $streamSync) +
+            (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync)
+        if ($ShowOutput -and $output) { Write-Host $output }
+
+        return @{
+            Output         = $output
+            ExitCode       = $proc.ExitCode
+            ConnectedEarly = (Test-VpnConnectedByIp)
+        }
+    } finally {
+        if ($proc) {
+            try { $proc.Dispose() } catch { }
+        }
+        Remove-Item $Runner.TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-VpnCliStreamPipe {
+    param(
+        [string]$ConnectAddr,
+        [string]$GroupSel,
+        [string]$Username,
+        [string]$Password,
+        [string]$DuoInput,
+        [string]$EffectiveDuo,
+        [string]$CliPath = $VpnCliPath,
+        [bool]$ShowOutput = $false,
+        [int]$PollTunnelMs = 300,
+        [int]$MaxWaitSeconds = 300,
+        [scriptblock]$StepCallback = $null
+    )
+    if (-not (Test-Path $CliPath)) {
+        throw "vpncli not found: $CliPath"
+    }
+    $runner = New-VpnCliStreamRunner -ConnectAddr $ConnectAddr -GroupSel $GroupSel -Username $Username `
+        -Password $Password -DuoInput $DuoInput -EffectiveDuo $EffectiveDuo -CliPath $CliPath
+    return Invoke-VpnCliRunnerCmd -Runner $runner -ShowOutput $ShowOutput -PollTunnelMs $PollTunnelMs `
+        -MaxWaitSeconds $MaxWaitSeconds -CliPath $CliPath -StepCallback $StepCallback
+}
+
+function Invoke-VpnCliCmdPipe {
+    param(
+        [array]$Steps,
+        [string]$CliPath = $VpnCliPath,
+        [bool]$ShowOutput = $false,
+        [int]$InitialDelayMs = 0,
+        [int]$PollTunnelMs = 0,
+        [int]$MaxWaitSeconds = 600
+    )
+    if (-not (Test-Path $CliPath)) {
+        throw "vpncli not found: $CliPath"
+    }
+
+    $runner = New-VpnCliCmdPipeRunner -Steps $Steps -CliPath $CliPath -InitialDelayMs $InitialDelayMs
+    return Invoke-VpnCliRunnerCmd -Runner $runner -ShowOutput $ShowOutput -PollTunnelMs $PollTunnelMs `
+        -MaxWaitSeconds $MaxWaitSeconds -CliPath $CliPath
+}
+
 # vpncli on Windows: stdout often only drains when read synchronously on the main thread (not background ReadLine).
 function Get-VpnSessionText {
     param($Session)
@@ -2271,11 +2649,11 @@ function Write-VpnConnectResult {
         Write-VpnDiagnosticLogSection -Title 'vpncli output (connect result)' -Body $Output
     }
     $vpnAdapter = Get-VpnTunnelAddress
-    $stats = $null
 
     if ($vpnAdapter) {
-        $stats = Get-VpnSessionStats
-        $server = Resolve-VpnStatusServer -Stats $stats -FallbackServer $ExpectedServer
+        # Tunnel IP is authoritative; skip Get-VpnSessionStats here — redirected stdin
+        # to vpncli can block ReadToEnd() and stall Stage 1 until GUI timeout.
+        $server = Resolve-VpnStatusServer -Stats $null -FallbackServer $ExpectedServer
         if ($server) {
             Write-Host "[OK] VPN connected: $server (IP: $($vpnAdapter.IPAddress))" -ForegroundColor Green
         } else {
@@ -2315,6 +2693,7 @@ function Write-VpnResultMarker {
         [string]$State
     )
     Write-Host (Get-VpnResultMarker -State $State) -ForegroundColor DarkGray
+    try { [Console]::Out.Flush() } catch { }
 }
 
 function Wait-VpnStepOrDelay {
@@ -2413,44 +2792,43 @@ function Stop-VpnCliForFailureAndDrain {
     Drain-VpnCliOutputAfterExit -Session $Session
 }
 
-function Complete-VpnConnectTimed {
+function Complete-VpnConnectResult {
     param(
-        $Session,
+        [string]$Output,
         [bool]$Connected,
         [bool]$ShowCliOutput,
-        [int]$ReadSeconds = 15,
         [switch]$PushPath,
-        [string[]]$DiagnosticMaskValues = @()
+        [string[]]$DiagnosticMaskValues = @(),
+        [string]$ExpectedServer = ""
     )
-    Read-VpnCliOutputFinal -Session $Session -MaxSeconds $ReadSeconds
-    $output = Get-VpnSessionText -Session $Session
-    if (Test-VpnCliAuthFailed -Text $output) {
-        if ($output -match '答：\s*\r?\n\s*>>\s*登录失败|MFA option field') {
+    if (Test-VpnCliAuthFailed -Text $Output) {
+        if ($Output -match '(?i)connect\s+\S+\d+[A-Za-z@]|contacting host \(\S+\d+[A-Za-z@]') {
+            Write-Host "[!!] vpncli received merged stdin (missing line breaks). Retry connect; if this persists, report a bug." -ForegroundColor Red
+        }
+        if ($Output -match '答：\s*\r?\n\s*>>\s*登录失败|MFA option field') {
             Write-Host "[!!] DUO/MFA input missed (empty answer). Retry vpn-connect and approve push promptly." -ForegroundColor Red
         } else {
             Write-Host "[!!] Login failed. Update credentials: vpn-config set user <netid>" -ForegroundColor Red
         }
         if ($PushPath) {
-            Write-DuoPromptDiagnostics -Text $output -MaskValues $DiagnosticMaskValues
-            Write-RecentVpnMfaBuffer -Text $output -MaskValues $DiagnosticMaskValues
+            Write-DuoPromptDiagnostics -Text $Output -MaskValues $DiagnosticMaskValues
+            Write-RecentVpnMfaBuffer -Text $Output -MaskValues $DiagnosticMaskValues
         }
         Write-CiscoLogDiagnostics -MaskValues $DiagnosticMaskValues
-        Write-VpnCliTail -Output $output -Force
+        Write-VpnCliTail -Output $Output -Force
         Write-VpnDiagnosticLogHint
         return @{ Connected = $false; CertAccepted = $false; AuthFailed = $true }
     }
     if (Test-VpnConnectedByIp) { $Connected = $true }
-    $Connected = Write-VpnConnectResult -Connected $Connected -Output $output -ShowCliOutput $ShowCliOutput -ExpectedServer $Cred.Server
+    $Connected = Write-VpnConnectResult -Connected $Connected -Output $Output -ShowCliOutput $ShowCliOutput -ExpectedServer $ExpectedServer
     if (-not $Connected) {
-        Stop-VpnCliForFailureAndDrain -Session $Session
-        $output = Get-VpnSessionText -Session $Session
         if ($PushPath) {
-            Write-DuoPromptDiagnostics -Text $output -MaskValues $DiagnosticMaskValues
-            Write-RecentVpnMfaBuffer -Text $output -MaskValues $DiagnosticMaskValues
+            Write-DuoPromptDiagnostics -Text $Output -MaskValues $DiagnosticMaskValues
+            Write-RecentVpnMfaBuffer -Text $Output -MaskValues $DiagnosticMaskValues
         }
-        Write-VpnTunnelDiagnostics -Session $Session
+        Write-VpnTunnelDiagnostics
         Write-CiscoLogDiagnostics -MaskValues $DiagnosticMaskValues
-        Write-VpnCliTail -Output $output -Force
+        Write-VpnCliTail -Output $Output -Force
         Write-VpnDiagnosticLogHint
     } else {
         Clear-VpnConnectDiagnosticLog
@@ -2458,7 +2836,73 @@ function Complete-VpnConnectTimed {
     return @{ Connected = $Connected; CertAccepted = $true; AuthFailed = $false }
 }
 
-# Timed stdin only between steps; collect vpncli text once at the end (initial-release pattern).
+function Complete-VpnConnectTimed {
+    param(
+        $Session,
+        [bool]$Connected,
+        [bool]$ShowCliOutput,
+        [int]$ReadSeconds = 15,
+        [switch]$PushPath,
+        [string[]]$DiagnosticMaskValues = @(),
+        [string]$ExpectedServer = ""
+    )
+    Read-VpnCliOutputFinal -Session $Session -MaxSeconds $ReadSeconds
+    $output = Get-VpnSessionText -Session $Session
+    $result = Complete-VpnConnectResult -Output $output -Connected $Connected -ShowCliOutput $ShowCliOutput -PushPath:$PushPath -DiagnosticMaskValues $DiagnosticMaskValues -ExpectedServer $ExpectedServer
+    if (-not $result.Connected) {
+        Stop-VpnCliForFailureAndDrain -Session $Session
+        $output = Get-VpnSessionText -Session $Session
+        if ($PushPath) {
+            Write-DuoPromptDiagnostics -Text $output -MaskValues $DiagnosticMaskValues
+            Write-RecentVpnMfaBuffer -Text $output -MaskValues $DiagnosticMaskValues
+        }
+        Write-VpnCliTail -Output $output -Force
+    }
+    return $result
+}
+
+# Cisco Secure Client 5.x on Windows rejects interactive Process.StandardInput for vpncli -s.
+# Feed commands through writer.ps1 | vpncli -s pipe; main process polls for MFA menu and tunnel IP.
+function Invoke-VpnConnectCmdPipe {
+    param(
+        [string]$ConnectAddr,
+        $Cred,
+        $Config,
+        [string]$DuoInputFallback,
+        [string]$EffectiveDuo,
+        [string]$ConfiguredPushTarget,
+        [bool]$ShowCliOutput
+    )
+    $diagnosticMaskValues = Get-VpnDiagnosticMaskValues -Cred $Cred
+    $groupSel = Get-VpnGroupSelection -Config $Config -Session $null
+
+    $duoInput = $null
+    if ($EffectiveDuo -eq "push") {
+        $duoInput = if ($ConfiguredPushTarget) { $ConfiguredPushTarget } else { Get-DuoCliInput -EffectiveDuo $EffectiveDuo }
+    } else {
+        $duoInput = $DuoInputFallback
+    }
+
+    Write-Host "[->] Starting VPN connection..." -ForegroundColor Cyan
+    if ($EffectiveDuo -ne "passcode") {
+        Write-Host "[>>] Waiting for DUO approval — approve on your phone when prompted..." -ForegroundColor Yellow
+    }
+
+    $stepCallback = {
+        param([string]$msg)
+        Write-Host $msg -ForegroundColor Gray
+    }
+
+    # Must cover writer MFA wait (15s) + DUO/tunnel wait (50s) + connect steps.
+    $maxWaitSeconds = 120
+    $pipeResult = Invoke-VpnCliStreamPipe -ConnectAddr $ConnectAddr -GroupSel $groupSel -Username $Cred.Username `
+        -Password $Cred.Password -DuoInput $duoInput -EffectiveDuo $EffectiveDuo -ShowCliOutput $ShowCliOutput `
+        -PollTunnelMs 300 -MaxWaitSeconds $maxWaitSeconds -StepCallback $stepCallback
+    $connected = [bool]$pipeResult.ConnectedEarly
+    if (-not $connected) { $connected = (Test-VpnConnectedByIp) }
+    return Complete-VpnConnectResult -Output $pipeResult.Output -Connected $connected -ShowCliOutput $ShowCliOutput -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues -ExpectedServer $Cred.Server
+}
+
 function Invoke-VpnConnectTimed {
     param(
         $Session,
@@ -2470,73 +2914,7 @@ function Invoke-VpnConnectTimed {
         [string]$ConfiguredPushTarget,
         [bool]$ShowCliOutput
     )
-    $proc = $Session.Process
-    $connected = $false
-    $diagnosticMaskValues = Get-VpnDiagnosticMaskValues -Cred $Cred
-
-    # Fixed delays between stdin writes (vpncli on Windows does not expose prompts on stdout).
-    # After MFA input, keep banner/cert acceptance active while polling for the tunnel.
-    Start-Sleep -Milliseconds 500
-
-    Write-Host "[1/6] Connecting to $ConnectAddr..." -ForegroundColor Gray
-    Send-VpnCliLine -Process $proc -Line "connect $ConnectAddr" -Session $Session -StepLabel 'connect'
-    Start-Sleep -Milliseconds 1500
-
-    $groupSel = Get-VpnGroupSelection -Config $Config -Session $Session
-    Write-Host "[2/6] Selecting group ($groupSel)..." -ForegroundColor Gray
-    Send-VpnCliLine -Process $proc -Line $groupSel -Session $Session -StepLabel 'group'
-    Start-Sleep -Milliseconds 500
-
-    Write-Host "[3/6] Sending username ($($Cred.Username))..." -ForegroundColor Gray
-    Send-VpnCliLine -Process $proc -Line $Cred.Username -Session $Session -StepLabel 'username'
-    Start-Sleep -Milliseconds 500
-
-    Write-Host "[4/6] Sending password..." -ForegroundColor Gray
-    Send-VpnCliLine -Process $proc -Line $Cred.Password -Session $Session -StepLabel 'password'
-    Start-Sleep -Milliseconds 500
-
-    if ($proc.HasExited) {
-        Read-VpnCliOutputFinal -Session $Session -MaxSeconds 5
-        $outputAfterPwd = Get-VpnSessionText -Session $Session
-        Write-Host "[!!] vpncli exited after password (exit $($proc.ExitCode))." -ForegroundColor Red
-        Write-DuoPromptDiagnostics -Text $outputAfterPwd -MaskValues $diagnosticMaskValues
-        Write-RecentVpnMfaBuffer -Text $outputAfterPwd -MaskValues $diagnosticMaskValues
-        Write-CiscoLogDiagnostics -MaskValues $diagnosticMaskValues
-        Write-VpnCliTail -Output $outputAfterPwd -Force
-        Write-VpnDiagnosticLogHint
-        return @{ Connected = $false; CertAccepted = $false; AuthFailed = $true }
-    }
-
-    Write-Host "[5/6] Waiting for MFA prompt..." -ForegroundColor Gray
-    Start-Sleep -Milliseconds 500
-
-    $duoInput = $null
-    if ($EffectiveDuo -eq "push") {
-        $duoInput = if ($ConfiguredPushTarget) { $ConfiguredPushTarget } else { Get-DuoCliInput -EffectiveDuo $EffectiveDuo }
-    } else {
-        $duoInput = $DuoInputFallback
-    }
-
-    Write-Host "[5/6] Sending DUO option ($DuoInput)..." -ForegroundColor Gray
-    Send-VpnCliLine -Process $proc -Line $DuoInput -Session $Session -StepLabel 'duo'
-
-    if ($EffectiveDuo -ne "passcode") {
-        Write-Host "[>>] Waiting for DUO approval (up to 50s)..." -ForegroundColor Yellow
-    }
-
-    if ($connected -or (Test-VpnConnectedByIp)) {
-        [void](Send-VpnCliLineIfAlive -Process $proc -Line "exit" -Session $Session -StepLabel 'exit-on-tunnel')
-        return Complete-VpnConnectTimed -Session $Session -Connected $true -ShowCliOutput $ShowCliOutput -ReadSeconds 3 -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues
-    }
-
-    if ($proc.HasExited) {
-        return Complete-VpnConnectTimed -Session $Session -Connected $connected -ShowCliOutput $ShowCliOutput -ReadSeconds 8 -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues
-    }
-
-    $connected = Wait-ForVpnTunnelAfterMfa -Session $Session -MaxSeconds 50 -PollMilliseconds 300 -BannerFirstSendSeconds 2 -ResendSeconds 1
-
-    $readSeconds = if ($connected -or (Test-VpnConnectedByIp)) { 3 } else { 8 }
-    return Complete-VpnConnectTimed -Session $Session -Connected $connected -ShowCliOutput $ShowCliOutput -ReadSeconds $readSeconds -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues
+    return Invoke-VpnConnectCmdPipe -ConnectAddr $ConnectAddr -Cred $Cred -Config $Config -DuoInputFallback $DuoInputFallback -EffectiveDuo $EffectiveDuo -ConfiguredPushTarget $ConfiguredPushTarget -ShowCliOutput $ShowCliOutput
 }
 
 # Invoke-VpnConnectPrompted removed: vpncli does not expose prompts on redirected stdout (Windows).
@@ -2558,8 +2936,9 @@ function Stop-VpnCliSession {
     }
 }
 
-# vpn-connect: 自动连接 VPN (6 步交互) / Auto-connect VPN (prompt-driven vpncli interaction)
+# vpn-connect: 自动连接 VPN / Auto-connect VPN (cmd pipe mode)
 # 1. 连接服务器  2. 选择分组  3. 发送用户名  4. 发送密码  5. DUO 验证  6. 接受证书
+# 通过 writer.ps1 | vpncli -s 管道方式喂入命令，主进程轮询 MFA 菜单和隧道 IP。
 function Connect-Vpn {
     $targetProfile = if ($Preset) { $Preset } else { Get-ActiveProfile }
     $usingPresetProfile = Test-PresetProfileName -Name $targetProfile
@@ -2664,46 +3043,28 @@ function Connect-Vpn {
         $connectAddr = "${server}:$($config.Port)"
     }
 
-    $session = $null
     $connected = $false
     $resultMarkerWritten = $false
     Clear-VpnConnectDiagnosticLog
 
     try {
-        $session = New-VpnCliSession -CliPath $VpnCliPath -ShowOutput $showCliOutput
         $connectParams = @{
-            Session       = $session
-            ConnectAddr   = $connectAddr
-            Cred          = $cred
-            Config        = $config
-            DuoInputFallback = $duoInput
-            EffectiveDuo  = $effectiveDuo
+            ConnectAddr          = $connectAddr
+            Cred                 = $cred
+            Config               = $config
+            DuoInputFallback     = $duoInput
+            EffectiveDuo         = $effectiveDuo
             ConfiguredPushTarget = $configuredPushTarget
-            ShowCliOutput = $showCliOutput
+            ShowCliOutput        = $showCliOutput
         }
-        $result = Invoke-VpnConnectTimed @connectParams
+        $result = Invoke-VpnConnectCmdPipe @connectParams
         $connected = $result.Connected
     } catch {
         $errorText = $_.Exception.Message
         if (-not $errorText) { $errorText = "$_" }
-        $diagnosticMaskValues = Get-VpnDiagnosticMaskValues -Cred $cred
-        if ($session -and $errorText -match 'vpncli exited before stdin write \(group\)') {
-            Read-VpnCliOutputFinal -Session $session -MaxSeconds 3
-            $earlyOutput = Get-VpnSessionText -Session $session
-            Write-DuoPromptDiagnostics -Text $earlyOutput -MaskValues $diagnosticMaskValues
-            Write-RecentVpnMfaBuffer -Text $earlyOutput -MaskValues $diagnosticMaskValues
-            Write-CiscoLogDiagnostics -MaskValues $diagnosticMaskValues
-            Write-VpnCliTail -Output $earlyOutput -Force
-            Write-VpnDiagnosticLogHint
-            Write-Host "[!!] vpncli could not reach the server. Check: network, DNS, vpnagent service." -ForegroundColor Red
-        }
         Write-Host "[!!] Error: $errorText" -ForegroundColor Red
         Write-VpnResultMarker -State FAILED
         $resultMarkerWritten = $true
-    } finally {
-        if ($session) {
-            Stop-VpnCliSession -Session $session -Connected $connected
-        }
     }
     if (-not $resultMarkerWritten) {
         if ($connected) {

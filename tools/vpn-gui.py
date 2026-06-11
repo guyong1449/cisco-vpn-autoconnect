@@ -1869,7 +1869,7 @@ $elapsed = [Math]::Min($elapsed, {SESSION_LIMIT_SECONDS})
         method = self.duo_var.get()
         self.session_label.config(text="")
         self._log(f"Connecting... (DUO: {method})")
-        self._run_vpn_cmd(["-Connect", "-DuoMethod", method], timeout=240)
+        self._run_vpn_cmd(["-Connect", "-DuoMethod", method], timeout=300)
 
     def _disconnect(self):
         self._log("Disconnecting...")
