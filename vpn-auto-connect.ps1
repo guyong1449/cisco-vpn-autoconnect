@@ -2265,6 +2265,7 @@ function New-VpnCliStreamRunner {
 
     $mfaFlagPath = Join-Path $tempDir 'step-mfa.flag'
     $tunnelFlagPath = Join-Path $tempDir 'tunnel-ready.flag'
+    $progressFilePath = Join-Path $tempDir 'step-progress.txt'
     $duoWaitMs = 50000
     $bannerRetries = if ($EffectiveDuo -eq 'passcode') { 3 } else { 5 }
 
@@ -2288,28 +2289,31 @@ function Wait-ForFlag([string]`$Path, [int]`$MaxMs, [int]`$PollMs) {
     }
     return (Test-Path -LiteralPath `$Path)
 }
+function Write-StepProgress([string]`$Msg) {
+    Add-Content -LiteralPath (Join-Path `$dir 'step-progress.txt') -Value `$Msg -Encoding ASCII
+}
 `$dir = Split-Path -Parent `$MyInvocation.MyCommand.Path
 `$mfaFlag = '$($mfaFlagPath -replace "'", "''")'
 `$tunnelFlag = '$($tunnelFlagPath -replace "'", "''")'
-[Console]::Error.WriteLine('[1/6] Connecting to server...')
+Write-StepProgress '[1/6] Connecting to server...'
 Write-VpnCliLine ('connect ' + (Read-VpnCliValue (Join-Path `$dir 'connect.txt')))
 Start-Sleep -Milliseconds 1500
-[Console]::Error.WriteLine('[2/6] Selecting group...')
+Write-StepProgress '[2/6] Selecting group...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'group.txt'))
 Start-Sleep -Milliseconds 500
-[Console]::Error.WriteLine('[3/6] Sending username...')
+Write-StepProgress '[3/6] Sending username...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'user.txt'))
 Start-Sleep -Milliseconds 500
-[Console]::Error.WriteLine('[4/6] Sending password...')
+Write-StepProgress '[4/6] Sending password...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'pass.txt'))
-[Console]::Error.WriteLine('[5/6] Waiting for MFA menu...')
+Write-StepProgress '[5/6] Waiting for MFA menu...'
 [void](Wait-ForFlag -Path `$mfaFlag -MaxMs 15000 -PollMs 200)
-[Console]::Error.WriteLine('[5/6] Sending DUO option...')
+Write-StepProgress '[5/6] Sending DUO option...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'duo.txt'))
-[Console]::Error.WriteLine('[>>] Waiting for DUO approval...')
+Write-StepProgress '[>>] Waiting for DUO approval...'
 [void](Wait-ForFlag -Path `$tunnelFlag -MaxMs $duoWaitMs -PollMs 300)
 if (-not (Test-Path -LiteralPath `$tunnelFlag)) {
-    [Console]::Error.WriteLine('[6/6] Accepting banner/certificate...')
+    Write-StepProgress '[6/6] Accepting banner/certificate...'
     for (`$i = 0; `$i -lt $bannerRetries; `$i++) {
         Write-VpnCliLine 'y'
         Start-Sleep -Seconds 1
@@ -2326,10 +2330,11 @@ Write-VpnCliLine 'exit'
     [System.IO.File]::WriteAllText($runPath, $runContent, (New-Object System.Text.UTF8Encoding $false))
 
     return @{
-        CmdPath         = $runPath
-        TempDir         = $tempDir
-        MfaFlagPath     = $mfaFlagPath
-        TunnelFlagPath  = $tunnelFlagPath
+        CmdPath          = $runPath
+        TempDir          = $tempDir
+        MfaFlagPath      = $mfaFlagPath
+        TunnelFlagPath   = $tunnelFlagPath
+        ProgressFilePath = $progressFilePath
     }
 }
 
@@ -2423,13 +2428,38 @@ function Invoke-VpnCliRunnerCmd {
 
         $stdoutBuffer = New-Object System.Text.StringBuilder
         $stderrBuffer = New-Object System.Text.StringBuilder
-        $streamSync = New-Object object
+        $stdoutSync = New-Object object
+        $stderrSync = New-Object object
         $mfaFlagPath = if ($Runner.MfaFlagPath) { [string]$Runner.MfaFlagPath } else { "" }
         $tunnelFlagPath = if ($Runner.TunnelFlagPath) { [string]$Runner.TunnelFlagPath } else { "" }
+        $progressFilePath = if ($Runner.ProgressFilePath) { [string]$Runner.ProgressFilePath } else { "" }
         $mfaFlagWritten = $false
         $tunnelFlagWritten = $false
         $forceStopped = $false
-        $lastStepIdx = 0
+        $lastProgressLine = 0
+
+        # Background readers avoid Peek() blocking the poll loop and starving the pipe.
+        $stdoutTask = [System.Threading.Tasks.Task]::Run([Action]{
+            try {
+                while (-not $proc.HasExited) {
+                    $line = $proc.StandardOutput.ReadLine()
+                    if ($null -eq $line) { break }
+                    [System.Threading.Monitor]::Enter($stdoutSync)
+                    try { [void]$stdoutBuffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($stdoutSync) }
+                    if ($ShowOutput) { Write-Host $line }
+                }
+            } catch { }
+        })
+        $stderrTask = [System.Threading.Tasks.Task]::Run([Action]{
+            try {
+                while (-not $proc.HasExited) {
+                    $line = $proc.StandardError.ReadLine()
+                    if ($null -eq $line) { break }
+                    [System.Threading.Monitor]::Enter($stderrSync)
+                    try { [void]$stderrBuffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($stderrSync) }
+                }
+            } catch { }
+        })
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $MaxWaitSeconds) {
@@ -2444,24 +2474,19 @@ function Invoke-VpnCliRunnerCmd {
                 Stop-VpnCliRunnerProcessTree -Process $proc
                 break
             }
-            # Read stderr first — step markers live there; stdout Peek() can block.
-            [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardError -Buffer $stderrBuffer -SyncRoot $streamSync)
-            [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardOutput -Buffer $stdoutBuffer -SyncRoot $streamSync)
-            # Detect step markers from writer.ps1 stderr and fire callback
-            if ($StepCallback) {
-                $stderrNow = Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync
-                $stepMatches = [regex]::Matches($stderrNow, '\[\d+/\d+\]\s*[^\r\n]+|\[\>\>\]\s*[^\r\n]+')
-                foreach ($m in $stepMatches) {
-                    $markerPos = $m.Index
-                    if ($markerPos -ge $lastStepIdx) {
-                        $lastStepIdx = $markerPos + $m.Length
-                        try { & $StepCallback $m.Value } catch { }
+            # Step progress from writer file — never touches stderr (avoids writer blocking).
+            if ($StepCallback -and $progressFilePath -and (Test-Path -LiteralPath $progressFilePath)) {
+                $progressLines = @(Get-Content -LiteralPath $progressFilePath -ErrorAction SilentlyContinue)
+                for ($i = $lastProgressLine; $i -lt $progressLines.Count; $i++) {
+                    $line = [string]$progressLines[$i]
+                    if ($line) {
+                        try { & $StepCallback $line } catch { }
                     }
                 }
+                $lastProgressLine = $progressLines.Count
             }
             if ($mfaFlagPath -and -not $mfaFlagWritten) {
-                $liveText = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $streamSync) +
-                    (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync)
+                $liveText = Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $stdoutSync
                 if ((Test-VpnCliOutputHasMfaMenu -Text $liveText) -or (Test-VpnCliAuthFailed -Text $liveText)) {
                     try {
                         New-Item -Path $mfaFlagPath -ItemType File -Force | Out-Null
@@ -2477,26 +2502,23 @@ function Invoke-VpnCliRunnerCmd {
         } elseif (-not $forceStopped) {
             [void]$proc.WaitForExit(10000)
         }
-        [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardError -Buffer $stderrBuffer -SyncRoot $streamSync)
-        [void](Read-VpnCliRunnerStreamChunk -Reader $proc.StandardOutput -Buffer $stdoutBuffer -SyncRoot $streamSync)
-        if ($forceStopped) {
-            try { $proc.StandardOutput.Close() } catch { }
-            try { $proc.StandardError.Close() } catch { }
-        } else {
-            $tailOut = Read-VpnCliProcessStreamBounded -Reader $proc.StandardOutput -MaxMs 1500
-            if ($tailOut) {
-                [System.Threading.Monitor]::Enter($streamSync)
-                try { [void]$stdoutBuffer.Append($tailOut) } finally { [System.Threading.Monitor]::Exit($streamSync) }
-            }
-            $tailErr = Read-VpnCliProcessStreamBounded -Reader $proc.StandardError -MaxMs 1500
-            if ($tailErr) {
-                [System.Threading.Monitor]::Enter($streamSync)
-                try { [void]$stderrBuffer.Append($tailErr) } finally { [System.Threading.Monitor]::Exit($streamSync) }
+        try { $proc.StandardOutput.Close() } catch { }
+        try { $proc.StandardError.Close() } catch { }
+        try { [void]$stdoutTask.Wait(3000) } catch { }
+        try { [void]$stderrTask.Wait(3000) } catch { }
+        # Flush any remaining step lines after process exit.
+        if ($StepCallback -and $progressFilePath -and (Test-Path -LiteralPath $progressFilePath)) {
+            $progressLines = @(Get-Content -LiteralPath $progressFilePath -ErrorAction SilentlyContinue)
+            for ($i = $lastProgressLine; $i -lt $progressLines.Count; $i++) {
+                $line = [string]$progressLines[$i]
+                if ($line) {
+                    try { & $StepCallback $line } catch { }
+                }
             }
         }
 
-        $output = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $streamSync) +
-            (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $streamSync)
+        $output = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $stdoutSync) +
+            (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $stderrSync)
         if ($ShowOutput -and $output) { Write-Host $output }
 
         return @{
