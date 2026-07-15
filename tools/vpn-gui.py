@@ -36,7 +36,7 @@ _CREATION_NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 UI_LATIN_FONT = "Segoe UI"
 UI_CJK_FONT = "SimSun"
 MONO_LATIN_FONT = "Cascadia Code"
-POWERSHELL_EXE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+POWERSHELL_EXE = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
 VPNCLI_EXE = Path(r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpncli.exe")
 SESSION_LIMIT_SECONDS = 24 * 60 * 60
 APP_USER_MODEL_ID = "VPNAutoConnect.GUI"
@@ -334,7 +334,7 @@ class App:
         self.root.resizable(False, False)
         self.root.configure(bg=C["bg"])
         self._set_window_icon()
-        self._powershell = str(POWERSHELL_EXE) if POWERSHELL_EXE.exists() else "powershell"
+        self._powershell = str(POWERSHELL_EXE)
         self._suspend_duo_sync = False
         self._ensure_profile_storage_ready()
 

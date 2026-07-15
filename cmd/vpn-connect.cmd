@@ -6,15 +6,15 @@
 @REM        vpn-connect -Preset dku
 @REM        vpn-connect -Preset duke -DuoMethod push
 @if "%~1"=="" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect
+    "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect
     goto :eof
 )
 @if /I "%~1"=="push" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect -DuoMethod push
+    "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect -DuoMethod push
     goto :eof
 )
 @if /I "%~1"=="passcode" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect -DuoMethod passcode
+    "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect -DuoMethod passcode
     goto :eof
 )
-@powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect %*
+@"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\vpn-auto-connect.ps1" -Connect %*

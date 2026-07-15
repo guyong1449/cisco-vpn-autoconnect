@@ -2115,6 +2115,21 @@ function Test-VpnCliAuthFailed {
     return $Text -match '登录失败|Login denied|Authentication failed|[Aa]ccess denied|invalid credentials'
 }
 
+function Test-VpnCliBlockedByCiscoUi {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return $Text -match '另一个 Cisco Secure Client 应用程序已在使用功能|another Cisco Secure Client application is using|another Cisco.*application.*using'
+}
+
+function Test-VpnCliStartupOnlyExit {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    if ($Text -notmatch 'registered with local VPN subsystem') { return $false }
+    if ($Text -notmatch '连接准备就绪|Connection is ready') { return $false }
+    if ($Text -notmatch 'goodbye') { return $false }
+    return ($Text -notmatch 'Username:|Password:|Passcode:|answer:|答：|Login denied|Authentication failed|登录失败')
+}
+
 function Wait-ForVpnPrompt {
     param(
         [System.Text.StringBuilder]$Buffer,
@@ -2189,14 +2204,21 @@ function Get-VpnSessionText {
 function Drain-VpnCliOutputAfterExit {
     param($Session)
     $proc = $Session.Process
-    if (-not $proc -or -not $proc.StandardOutput) { return }
-    if (-not $proc.HasExited) { return }
     if ($Session.OutputDrained) { return }
+    $Session.OutputDrained = $false
+    if (-not $proc) {
+        throw "vpncli output drain failed: process is missing."
+    }
+    if (-not $proc.HasExited) {
+        throw "vpncli output drain failed: process is still running."
+    }
+    if (-not $proc.StandardOutput -or -not $proc.StandardError) {
+        throw "vpncli output drain failed: redirected stdout/stderr is unavailable."
+    }
     $buf = $Session.Buffer
     $echo = $Session.ShowOutput
     $readAny = $false
     foreach ($stream in @($proc.StandardOutput, $proc.StandardError)) {
-        if (-not $stream) { continue }
         try {
             $text = $stream.ReadToEnd()
             if ($text) {
@@ -2204,7 +2226,10 @@ function Drain-VpnCliOutputAfterExit {
                 if ($echo) { Write-Host -NoNewline $text }
                 $readAny = $true
             }
-        } catch { }
+        } catch {
+            $Session.OutputDrained = $false
+            throw "vpncli output drain failed while reading redirected stdout/stderr: $($_.Exception.Message)"
+        }
     }
     $Session.OutputDrained = $true
     if ($echo -and $readAny) { Write-Host "" }
@@ -2225,35 +2250,14 @@ function New-VpnCliSession {
     $proc = [System.Diagnostics.Process]::Start($psi)
     $sync = New-Object object
     $buffer = New-Object System.Text.StringBuilder
-    $outputTask = [System.Threading.Tasks.Task]::Run([Action]{
-        try {
-            while (-not $proc.HasExited) {
-                $line = $proc.StandardOutput.ReadLine()
-                if ($null -eq $line) { break }
-                [System.Threading.Monitor]::Enter($sync)
-                try { [void]$buffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($sync) }
-                if ($ShowOutput) { Write-Host $line }
-            }
-        } catch { }
-    })
-    $errorTask = [System.Threading.Tasks.Task]::Run([Action]{
-        try {
-            while (-not $proc.HasExited) {
-                $line = $proc.StandardError.ReadLine()
-                if ($null -eq $line) { break }
-                [System.Threading.Monitor]::Enter($sync)
-                try { [void]$buffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($sync) }
-                if ($ShowOutput) { Write-Host $line }
-            }
-        } catch { }
-    })
     return @{
         Process    = $proc
         Buffer     = $buffer
         Sync       = $sync
         ShowOutput = $ShowOutput
-        Tasks      = @($outputTask, $errorTask)
+        Tasks      = @()
         OutputDrained = $false
+        ProcessDisposed = $false
     }
 }
 
@@ -2403,14 +2407,39 @@ function Read-VpnCliOutputFinal {
 
 function Stop-VpnCliForFailureAndDrain {
     param($Session)
+    if ($Session.ProcessDisposed) {
+        if ($Session.OutputDrained) { return $true }
+        throw "vpncli finalization failed: process was disposed before redirected output was drained."
+    }
     $proc = $Session.Process
-    if (-not $proc) { return }
+    if (-not $proc) { throw "vpncli finalization failed: process is missing." }
     if (-not $proc.HasExited) {
-        Write-Host "[..] vpncli still running after tunnel wait; stopping it to capture final output..." -ForegroundColor DarkGray
-        try { $proc.Kill() } catch { }
-        try { [void]$proc.WaitForExit(3000) } catch { }
+        Write-Host "[..] vpncli still running after connect failure; stopping it to capture final output..." -ForegroundColor DarkGray
+        try {
+            $proc.Kill()
+        } catch {
+            throw "vpncli finalization failed while stopping the process: $($_.Exception.Message)"
+        }
+        try {
+            [void]$proc.WaitForExit(3000)
+        } catch {
+            throw "vpncli finalization failed while waiting for process exit: $($_.Exception.Message)"
+        }
+    }
+    if (-not $proc.HasExited) {
+        throw "vpncli finalization failed: process did not exit after stop."
     }
     Drain-VpnCliOutputAfterExit -Session $Session
+    if (-not $Session.OutputDrained) {
+        throw "vpncli finalization failed: redirected output could not be drained."
+    }
+    try {
+        $proc.Dispose()
+        $Session.ProcessDisposed = $true
+    } catch {
+        throw "vpncli finalization failed while disposing the process: $($_.Exception.Message)"
+    }
+    return $true
 }
 
 function Complete-VpnConnectTimed {
@@ -2468,7 +2497,8 @@ function Invoke-VpnConnectTimed {
         [string]$DuoInputFallback,
         [string]$EffectiveDuo,
         [string]$ConfiguredPushTarget,
-        [bool]$ShowCliOutput
+        [bool]$ShowCliOutput,
+        [int]$InitialConnectDelayMs = 500
     )
     $proc = $Session.Process
     $connected = $false
@@ -2476,11 +2506,11 @@ function Invoke-VpnConnectTimed {
 
     # Fixed delays between stdin writes (vpncli on Windows does not expose prompts on stdout).
     # After MFA input, keep banner/cert acceptance active while polling for the tunnel.
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds $InitialConnectDelayMs
 
     Write-Host "[1/6] Connecting to $ConnectAddr..." -ForegroundColor Gray
     Send-VpnCliLine -Process $proc -Line "connect $ConnectAddr" -Session $Session -StepLabel 'connect'
-    Start-Sleep -Milliseconds 1500
+    Start-Sleep -Milliseconds 500
 
     $groupSel = Get-VpnGroupSelection -Config $Config -Session $Session
     Write-Host "[2/6] Selecting group ($groupSel)..." -ForegroundColor Gray
@@ -2544,17 +2574,48 @@ function Invoke-VpnConnectTimed {
 function Stop-VpnCliSession {
     param($Session, [bool]$Connected)
     $proc = $Session.Process
-    if (-not $proc -or $proc.HasExited) { return }
+    if (-not $proc) {
+        Write-Host "[!!] vpncli fallback cleanup failed; manual cleanup may be required: process is missing." -ForegroundColor Red
+        return $false
+    }
+    if ($Session.ProcessDisposed) { return $true }
+    $cleanupError = ""
     try {
-        if ($Connected) {
-            try { Send-VpnCliLine -Process $proc -Line "exit" -Session $Session -StepLabel 'exit' } catch { }
-            if (-not $proc.WaitForExit(3000)) { $proc.Kill() }
-        } else {
-            $proc.Kill()
+        if (-not $proc.HasExited) {
+            if ($Connected) {
+                try { Send-VpnCliLine -Process $proc -Line "exit" -Session $Session -StepLabel 'exit' } catch { }
+                if (-not $proc.WaitForExit(3000)) {
+                    $proc.Kill()
+                    if (-not $proc.WaitForExit(3000)) {
+                        throw "process is still running after forced cleanup wait."
+                    }
+                }
+            } else {
+                $proc.Kill()
+                if (-not $proc.WaitForExit(3000)) {
+                    throw "process is still running after cleanup wait."
+                }
+            }
         }
-    } catch { }
-    finally {
-        try { $proc.Dispose() } catch { }
+        if (-not $proc.HasExited) {
+            throw "process is still running after cleanup."
+        }
+    } catch {
+        $cleanupError = $_.Exception.Message
+    }
+
+    if ($cleanupError) {
+        Write-Host "[!!] vpncli fallback cleanup failed; manual cleanup may be required: $cleanupError" -ForegroundColor Red
+        return $false
+    }
+
+    try {
+        $proc.Dispose()
+        $Session.ProcessDisposed = $true
+        return $true
+    } catch {
+        Write-Host "[!!] vpncli fallback cleanup failed; manual cleanup may be required: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
     }
 }
 
@@ -2666,51 +2727,100 @@ function Connect-Vpn {
 
     $session = $null
     $connected = $false
-    $resultMarkerWritten = $false
     Clear-VpnConnectDiagnosticLog
 
-    try {
-        $session = New-VpnCliSession -CliPath $VpnCliPath -ShowOutput $showCliOutput
-        $connectParams = @{
-            Session       = $session
-            ConnectAddr   = $connectAddr
-            Cred          = $cred
-            Config        = $config
-            DuoInputFallback = $duoInput
-            EffectiveDuo  = $effectiveDuo
-            ConfiguredPushTarget = $configuredPushTarget
-            ShowCliOutput = $showCliOutput
+    $diagnosticMaskValues = Get-VpnDiagnosticMaskValues -Cred $cred
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $session = $null
+        $retryAfterAttempt = $false
+        $failureStoppedAndDrained = $false
+        try {
+            $session = New-VpnCliSession -CliPath $VpnCliPath -ShowOutput $showCliOutput
+            $connectParams = @{
+                Session       = $session
+                ConnectAddr   = $connectAddr
+                Cred          = $cred
+                Config        = $config
+                DuoInputFallback = $duoInput
+                EffectiveDuo  = $effectiveDuo
+                ConfiguredPushTarget = $configuredPushTarget
+                ShowCliOutput = $showCliOutput
+            }
+            $result = Invoke-VpnConnectTimed @connectParams
+            $connected = $result.Connected
+        } catch {
+            $errorText = $_.Exception.Message
+            if (-not $errorText) { $errorText = "$_" }
+            $attemptOutput = ""
+            $finalizationError = ""
+
+            if ($session) {
+                try {
+                    $failureStoppedAndDrained = [bool](Stop-VpnCliForFailureAndDrain -Session $session)
+                } catch {
+                    $finalizationError = $_.Exception.Message
+                    $failureStoppedAndDrained = $false
+                }
+                try { $attemptOutput = Get-VpnSessionText -Session $session } catch { }
+            }
+
+            $earlyStdinExit = (-not $finalizationError) -and ($errorText -match 'vpncli exited before stdin write \((connect|group)\)')
+            $startupOnlyExit = $earlyStdinExit -and (Test-VpnCliStartupOnlyExit -Text $attemptOutput)
+            $retryAfterAttempt = $attempt -eq 1 -and $startupOnlyExit
+            $protectedAttemptOutput = ""
+            try {
+                if ($finalizationError) {
+                    $protectedFinalizationError = Protect-VpnDiagnosticText -Text $finalizationError -MaskValues $diagnosticMaskValues
+                    Write-VpnDiagnosticLogSection -Title "vpncli finalization failure (attempt $attempt)" -Body $protectedFinalizationError
+                    Write-Host "[!!] vpncli attempt $attempt could not safely finalize: $protectedFinalizationError" -ForegroundColor Red
+                    Write-Host "[!!] Error: $errorText" -ForegroundColor Red
+                } elseif ($attemptOutput) {
+                    $protectedAttemptOutput = Protect-VpnDiagnosticText -Text $attemptOutput -MaskValues $diagnosticMaskValues
+                    Write-VpnDiagnosticLogSection -Title "vpncli output (attempt $attempt)" -Body $protectedAttemptOutput
+                }
+
+                if ($finalizationError) {
+                    $retryAfterAttempt = $false
+                } elseif ($retryAfterAttempt) {
+                    Write-Host "[..] vpncli exited before login prompts; retrying once..." -ForegroundColor Yellow
+                } else {
+                    Write-CiscoLogDiagnostics -MaskValues $diagnosticMaskValues
+                    Write-VpnDiagnosticLogHint
+
+                    if ($earlyStdinExit) {
+                        if (Test-VpnCliBlockedByCiscoUi -Text $attemptOutput) {
+                            Write-Host "[!!] Cisco Secure Client GUI is still using the VPN function. Quit the Cisco tray app, then retry." -ForegroundColor Red
+                        } else {
+                            Write-Host "[!!] vpncli exited before login prompts. Check the diagnostic log for Cisco's raw error." -ForegroundColor Red
+                        }
+                    }
+                    Write-Host "[!!] Error: $errorText" -ForegroundColor Red
+                }
+            } catch {
+                if (-not $retryAfterAttempt) {
+                    Write-Host "[!!] Error: $errorText" -ForegroundColor Red
+                }
+                Write-Host "[!!] Additional vpncli diagnostics could not be completed: $($_.Exception.Message)" -ForegroundColor DarkRed
+            }
+        } finally {
+            if ($session -and -not $failureStoppedAndDrained) {
+                $fallbackCleanupSucceeded = [bool](Stop-VpnCliSession -Session $session -Connected $connected)
+                if (-not $fallbackCleanupSucceeded) {
+                    $retryAfterAttempt = $false
+                    $connected = $false
+                }
+            }
         }
-        $result = Invoke-VpnConnectTimed @connectParams
-        $connected = $result.Connected
-    } catch {
-        $errorText = $_.Exception.Message
-        if (-not $errorText) { $errorText = "$_" }
-        $diagnosticMaskValues = Get-VpnDiagnosticMaskValues -Cred $cred
-        if ($session -and $errorText -match 'vpncli exited before stdin write \(group\)') {
-            Read-VpnCliOutputFinal -Session $session -MaxSeconds 3
-            $earlyOutput = Get-VpnSessionText -Session $session
-            Write-DuoPromptDiagnostics -Text $earlyOutput -MaskValues $diagnosticMaskValues
-            Write-RecentVpnMfaBuffer -Text $earlyOutput -MaskValues $diagnosticMaskValues
-            Write-CiscoLogDiagnostics -MaskValues $diagnosticMaskValues
-            Write-VpnCliTail -Output $earlyOutput -Force
-            Write-VpnDiagnosticLogHint
-            Write-Host "[!!] vpncli could not reach the server. Check: network, DNS, vpnagent service." -ForegroundColor Red
-        }
-        Write-Host "[!!] Error: $errorText" -ForegroundColor Red
-        Write-VpnResultMarker -State FAILED
-        $resultMarkerWritten = $true
-    } finally {
-        if ($session) {
-            Stop-VpnCliSession -Session $session -Connected $connected
+
+        if ($connected -or -not $retryAfterAttempt) {
+            break
         }
     }
-    if (-not $resultMarkerWritten) {
-        if ($connected) {
-            Write-VpnResultMarker -State CONNECTED
-        } else {
-            Write-VpnResultMarker -State FAILED
-        }
+
+    if ($connected) {
+        Write-VpnResultMarker -State CONNECTED
+    } else {
+        Write-VpnResultMarker -State FAILED
     }
 }
 

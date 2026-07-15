@@ -15,6 +15,7 @@ User configuration is encrypted with Windows DPAPI.
 > Run commands in **PowerShell** or **CMD**.
 > The GUI is supported by Python while
 > connect, disconnect, and config still go through the PowerShell core script.
+> All launchers use PowerShell 7 at `C:\Program Files\PowerShell\7\pwsh.exe` to avoid Cisco `vpncli` instability under Windows PowerShell 5.1.
 > Before connecting, if Cisco GUI (`csc_ui`) or another `vpncli` holds the connection lock, the script automatically ends those processes.
 
 ## Features
@@ -39,7 +40,7 @@ User configuration is encrypted with Windows DPAPI.
 
 - Windows 10/11
 - [Cisco Secure Client](https://www.cisco.com/) installed (with `vpncli.exe`)
-- PowerShell 5.1+ (built-in)
+- PowerShell 7 installed at `C:\Program Files\PowerShell\7\pwsh.exe`
 - Python 3.10+ (QR tools and GUI only)
 
 ### Setup
@@ -327,6 +328,7 @@ Cisco Secure Client 自动连接工具，支持 DUO 2FA、多配置管理、GUI 
 > 命令行请在 **PowerShell** 或 **CMD** 里执行。
 > GUI 是 Python 图形界面，
 > 连接、断开和配置仍由 PowerShell 核心脚本完成。
+> 所有启动入口固定使用 `C:\Program Files\PowerShell\7\pwsh.exe`，避免 Cisco `vpncli` 在 Windows PowerShell 5.1 下不稳定退出。
 > 连接前若 Cisco GUI（`csc_ui`）或其它 `vpncli` 占用了连接功能，脚本会结束这些进程。
 
 ## 功能特性
@@ -351,7 +353,7 @@ Cisco Secure Client 自动连接工具，支持 DUO 2FA、多配置管理、GUI 
 
 - Windows 10/11
 - [Cisco Secure Client](https://www.cisco.com/) 已安装（含 `vpncli.exe`）
-- PowerShell 5.1+（Windows 自带）
+- PowerShell 7，安装路径为 `C:\Program Files\PowerShell\7\pwsh.exe`
 - Python 3.10+（仅 QR 工具和 GUI 需要）
 
 ### 安装步骤

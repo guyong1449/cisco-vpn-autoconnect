@@ -193,6 +193,17 @@ if (Test-Path $cmdPath) {
     Write-Host "  [SKIP] vpn-connect.cmd not found" -ForegroundColor Yellow
 }
 
+$fixedPwshPathPattern = [regex]::Escape('C:\Program Files\PowerShell\7\pwsh.exe')
+$powerShellCmdFiles = @(Get-ChildItem (Join-Path $PSScriptRoot '..\cmd') -Filter '*.cmd' | Where-Object {
+    (Get-Content $_.FullName -Raw) -match '-NoProfile\s+-ExecutionPolicy\s+Bypass'
+})
+Assert-True ($powerShellCmdFiles.Count -gt 0) "PowerShell cmd launchers are present"
+foreach ($powerShellCmdFile in $powerShellCmdFiles) {
+    $powerShellCmdContent = Get-Content $powerShellCmdFile.FullName -Raw
+    Assert-Match $powerShellCmdContent $fixedPwshPathPattern "$($powerShellCmdFile.Name) uses the fixed PowerShell 7 path"
+    Assert-True ($powerShellCmdContent -notmatch '(?im)^\s*@?powershell(?:\.exe)?\s') "$($powerShellCmdFile.Name) does not launch Windows PowerShell 5.1"
+}
+
 # ============================================================
 Write-Host "`n=== Command Consolidation ===" -ForegroundColor Cyan
 # ============================================================
@@ -475,6 +486,469 @@ Assert-Match $duoDiagSanitized 'Push to XXX-3808' "Sanitized DUO diagnostics sti
 $protectedText = Protect-VpnDiagnosticText -Text "User: rw335" -MaskValues @("rw335")
 Assert-Match $protectedText '<masked>' "Diagnostic text masking hides the username"
 
+$ciscoUiBlockedText = ">> error: 连接功能不可用。另一个 Cisco Secure Client 应用程序已在使用功能。"
+Assert-True (Test-Path function:Test-VpnCliBlockedByCiscoUi) "Cisco UI lock classifier exists"
+Assert-True (Test-VpnCliBlockedByCiscoUi -Text $ciscoUiBlockedText) "vpncli output classifies Cisco UI lock error"
+
+$startupOnlyExitText = @"
+Cisco Secure Client (version 5.1.4.74) .
+
+  >> state: Unknown
+
+VPN>
+  >> notice: 连接准备就绪。
+
+VPN>
+  >> registered with local VPN subsystem.
+
+VPN> goodbye...
+"@
+Assert-True (Test-Path function:Test-VpnCliStartupOnlyExit) "Startup-only exit classifier exists"
+Assert-True (Test-VpnCliStartupOnlyExit -Text $startupOnlyExitText) "vpncli output classifies startup-only exit before login"
+Assert-True (-not (Test-VpnCliStartupOnlyExit -Text ($startupOnlyExitText + "`nUsername:"))) "Startup-only exit classifier rejects output that reached login prompts"
+Assert-True (-not (Test-VpnCliStartupOnlyExit -Text "registered with local VPN subsystem.`ngoodbye...")) "Startup-only exit classifier requires Cisco ready output"
+
+$connectHadVpnDebug = Test-Path Env:VPN_DEBUG
+$connectOriginalVpnDebug = $env:VPN_DEBUG
+$connectOriginalVerbosePreference = $VerbosePreference
+$env:VPN_DEBUG = '0'
+$VerbosePreference = 'SilentlyContinue'
+
+try {
+$newConnectMockStream = {
+    param([string]$Text, [bool]$ThrowOnRead, [string]$SessionId, [bool]$RecordDrain)
+    $stream = [pscustomobject]@{ Text = $Text; ThrowOnRead = $ThrowOnRead; SessionId = $SessionId; RecordDrain = $RecordDrain }
+    $stream | Add-Member -MemberType ScriptMethod -Name ReadToEnd -Value {
+        if ($this.RecordDrain) { $script:ConnectMockEvents += "drain:$($this.SessionId)" }
+        if ($this.ThrowOnRead) { throw "mock drain failure for $($this.SessionId)" }
+        return $this.Text
+    }
+    return $stream
+}
+$newConnectMockWriter = {
+    $writer = [pscustomobject]@{}
+    $writer | Add-Member -MemberType ScriptMethod -Name WriteLine -Value { param([string]$Line) }
+    $writer | Add-Member -MemberType ScriptMethod -Name Flush -Value { }
+    return $writer
+}
+$newConnectMockProcess = {
+    param(
+        [string]$SessionId,
+        [string]$OutputText,
+        [bool]$InitiallyExited = $false,
+        [bool]$KillThrows = $false,
+        [bool]$WaitLeavesAlive = $false,
+        [bool]$DrainThrows = $false,
+        [bool]$WaitThrows = $false,
+        [bool]$DisposeThrows = $false,
+        [bool]$MissingStandardError = $false
+    )
+    $proc = [pscustomobject]@{
+        SessionId = $SessionId
+        HasExited = $InitiallyExited
+        KillThrows = $KillThrows
+        WaitLeavesAlive = $WaitLeavesAlive
+        WaitThrows = $WaitThrows
+        DisposeThrows = $DisposeThrows
+        KillCount = 0
+        WaitCount = 0
+        DisposeCount = 0
+        StandardOutput = (& $newConnectMockStream $OutputText $DrainThrows $SessionId $true)
+        StandardError = if ($MissingStandardError) { $null } else { (& $newConnectMockStream "" $false $SessionId $false) }
+        StandardInput = (& $newConnectMockWriter)
+    }
+    $proc | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+        $this.KillCount++
+        $script:ConnectMockEvents += "stop:$($this.SessionId)"
+        if ($this.KillThrows) { throw "mock kill failure for $($this.SessionId)" }
+    }
+    $proc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param([int]$Milliseconds)
+        $this.WaitCount++
+        $script:ConnectMockEvents += "wait:$($this.SessionId)"
+        if ($this.WaitThrows) { throw "mock wait failure for $($this.SessionId)" }
+        if (-not $this.WaitLeavesAlive) { $this.HasExited = $true }
+        return $this.HasExited
+    }
+    $proc | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        $this.DisposeCount++
+        if ($this.DisposeThrows) { throw "mock dispose failure for $($this.SessionId)" }
+        $script:ConnectMockDisposedSessions += $this.SessionId
+        $script:ConnectMockEvents += "dispose:$($this.SessionId)"
+    }
+    return $proc
+}
+$newConnectMockSession = {
+    param($Process)
+    return @{
+        Id = $Process.SessionId
+        Process = $Process
+        Buffer = (New-Object System.Text.StringBuilder)
+        Sync = (New-Object object)
+        ShowOutput = $false
+        OutputDrained = $false
+        ProcessDisposed = $false
+    }
+}
+
+# Real Stop-VpnCliForFailureAndDrain contract tests.
+$script:ConnectMockEvents = @()
+$script:ConnectMockDisposedSessions = @()
+$proc = & $newConnectMockProcess 'already-exited' 'already exited tail' $true
+$session = & $newConnectMockSession $proc
+$result = Stop-VpnCliForFailureAndDrain -Session $session
+Assert-True $result "Finalizer returns success for an already-exited process"
+Assert-True $session.OutputDrained "Finalizer drains an already-exited process"
+Assert-True $session.ProcessDisposed "Finalizer marks an already-exited process disposed"
+Assert-Equal $proc.DisposeCount 1 "Finalizer disposes an already-exited process exactly once"
+
+$script:ConnectMockEvents = @()
+$script:ConnectMockDisposedSessions = @()
+$proc = & $newConnectMockProcess 'alive' 'alive process tail'
+$session = & $newConnectMockSession $proc
+$result = Stop-VpnCliForFailureAndDrain -Session $session
+Assert-True $result "Finalizer returns success after stopping an alive process"
+Assert-True $proc.HasExited "Finalizer verifies the killed process exited"
+Assert-True $session.OutputDrained "Finalizer drains after the alive process exits"
+Assert-True $session.ProcessDisposed "Finalizer marks the alive process disposed"
+Assert-Equal $proc.DisposeCount 1 "Finalizer disposes an alive process exactly once"
+Assert-Equal ($script:ConnectMockEvents -join ',') 'stop:alive,wait:alive,drain:alive,dispose:alive' "Finalizer orders stop, wait, drain, then dispose"
+
+foreach ($failureCase in @(
+    @{ Name = 'kill-throws'; KillThrows = $true; FallbackSucceeds = $false },
+    @{ Name = 'still-alive'; WaitLeavesAlive = $true; FallbackSucceeds = $true },
+    @{ Name = 'wait-throws'; WaitThrows = $true; FallbackSucceeds = $true },
+    @{ Name = 'drain-fails'; DrainThrows = $true; FallbackSucceeds = $true },
+    @{ Name = 'missing-stderr'; MissingStandardError = $true; FallbackSucceeds = $true },
+    @{ Name = 'dispose-throws'; DisposeThrows = $true; FallbackSucceeds = $false }
+)) {
+    $script:ConnectMockEvents = @()
+    $script:ConnectMockDisposedSessions = @()
+    $processParams = @{
+        SessionId = $failureCase.Name
+        OutputText = 'failure tail'
+        KillThrows = [bool]$failureCase.KillThrows
+        WaitLeavesAlive = [bool]$failureCase.WaitLeavesAlive
+        DrainThrows = [bool]$failureCase.DrainThrows
+        WaitThrows = [bool]$failureCase.WaitThrows
+        DisposeThrows = [bool]$failureCase.DisposeThrows
+        MissingStandardError = [bool]$failureCase.MissingStandardError
+    }
+    $proc = & $newConnectMockProcess @processParams
+    $session = & $newConnectMockSession $proc
+    $helperError = $null
+    try { [void](Stop-VpnCliForFailureAndDrain -Session $session) } catch { $helperError = $_.Exception.Message }
+    Assert-True $helperError "Finalizer reports $($failureCase.Name)"
+    if ($failureCase.Name -in @('drain-fails', 'missing-stderr')) {
+        Assert-True (-not $session.OutputDrained) "Finalizer does not mark failed drain as successful"
+    }
+    Assert-True (-not $session.ProcessDisposed) "Failed finalizer leaves disposal to caller fallback ($($failureCase.Name))"
+    if ($failureCase.Name -eq 'still-alive') { $proc.WaitLeavesAlive = $false }
+    if ($failureCase.Name -eq 'wait-throws') { $proc.WaitThrows = $false }
+    $fallbackResult = Stop-VpnCliSession -Session $session -Connected $false
+    if ($failureCase.FallbackSucceeds) {
+        Assert-True $fallbackResult "Fallback reports success after $($failureCase.Name)"
+        Assert-True $session.ProcessDisposed "Fallback disposes the process after $($failureCase.Name)"
+        Assert-Equal $proc.DisposeCount 1 "Fallback disposes exactly once after $($failureCase.Name)"
+    } else {
+        Assert-True (-not $fallbackResult) "Fallback reports failure after $($failureCase.Name)"
+        Assert-True (-not $session.ProcessDisposed) "Fallback does not claim disposal success after $($failureCase.Name)"
+    }
+}
+
+$script:ConnectMockEvents = @()
+$proc = & $newConnectMockProcess 'disposed-undrained' 'lost tail' $true
+$session = & $newConnectMockSession $proc
+$session.ProcessDisposed = $true
+$session.OutputDrained = $false
+$helperError = $null
+try { [void](Stop-VpnCliForFailureAndDrain -Session $session) } catch { $helperError = $_.Exception.Message }
+Assert-True $helperError "Finalizer rejects disposed-but-undrained session state"
+
+# Connect-Vpn orchestration regression: failed sessions start alive and must be
+# stopped before their output can be drained, classified, and logged.
+$connectMockNames = @(
+    'Get-ActiveProfile',
+    'Test-PresetProfileName',
+    'Load-ProfileCredentials',
+    'Load-ProfileConfig',
+    'Test-VpnConnectedForStatus',
+    'Test-VpnAgentRunning',
+    'Stop-CiscoClientBlockers',
+    'New-VpnCliSession',
+    'Invoke-VpnConnectTimed',
+    'Test-VpnCliStartupOnlyExit',
+    'Write-VpnResultMarker',
+    'Write-CiscoLogDiagnostics',
+    'Write-VpnDiagnosticLogHint'
+)
+$connectOriginalFunctions = @{}
+foreach ($name in $connectMockNames) {
+    $connectOriginalFunctions[$name] = (Get-Item -Path "function:$name").ScriptBlock
+}
+$origConnectVpnCliPath = $script:VpnCliPath
+$origConnectDiagnosticLogPath = $script:VpnDiagnosticLogPath
+$origConnectDiagnosticLogDir = $script:VpnDiagnosticLogDir
+$connectDiagTestDir = Join-Path $env:TEMP "vpn-connect-orchestration-$(Get-Random)"
+New-Item -ItemType Directory -Path $connectDiagTestDir -Force | Out-Null
+$resetConnectMockState = {
+    param([string]$Scenario, [string[]]$Outcomes)
+    $script:ConnectMockAttemptOutcomes = @($Outcomes)
+    $script:ConnectMockSessionCount = 0
+    $script:ConnectMockInvokeDelays = @()
+    $script:ConnectMockMarkers = @()
+    $script:ConnectMockEvents = @()
+    $script:ConnectMockDisposedSessions = @()
+    $script:ConnectMockSessions = @()
+    $script:VpnDiagnosticLogDir = $connectDiagTestDir
+    $script:VpnDiagnosticLogPath = $null
+}
+$connectEscapedError = $null
+try {
+    Set-Item function:Get-ActiveProfile -Value { return 'test' }
+    Set-Item function:Test-PresetProfileName -Value { param([string]$Name) return $false }
+    Set-Item function:Load-ProfileCredentials -Value {
+        param([string]$Name)
+        return [pscustomobject]@{ Server = 'portal.dukekunshan.edu.cn'; Username = 'rw335'; Password = 'secret' }
+    }
+    Set-Item function:Load-ProfileConfig -Value {
+        param([string]$Name)
+        return [pscustomobject]@{ Server = 'portal.dukekunshan.edu.cn'; Group = '-Default-'; Port = '443'; DuoMethod = 'push'; DuoPushTarget = '' }
+    }
+    Set-Item function:Test-VpnConnectedForStatus -Value { return $false }
+    Set-Item function:Test-VpnAgentRunning -Value { return $true }
+    Set-Item function:Stop-CiscoClientBlockers -Value { return $true }
+    Set-Item function:New-VpnCliSession -Value {
+        param([string]$CliPath, [bool]$ShowOutput)
+        $script:ConnectMockSessionCount++
+        $id = [string]$script:ConnectMockSessionCount
+        $outcome = $script:ConnectMockAttemptOutcomes[$script:ConnectMockSessionCount - 1]
+        $tail = "attempt-id:$id`n"
+        $killThrows = $false
+        $waitLeavesAlive = $false
+        $drainThrows = $false
+        $waitThrows = $false
+        $disposeThrows = $false
+        $missingStandardError = $false
+        if ($outcome -in @('startup-throw', 'connect-startup-throw') -or $outcome -like 'finalize-*') {
+            $tail += "$startupOnlyExitText`nSTARTUP_SENTINEL`nUser: rw335"
+        } elseif ($outcome -eq 'gui-throw') {
+            $tail += '>> error: 连接功能不可用。另一个 Cisco Secure Client 应用程序已在使用功能。'
+        } else {
+            $tail += 'generic non-startup raw output for rw335'
+        }
+        if ($outcome -eq 'finalize-kill-throw') { $killThrows = $true }
+        if ($outcome -eq 'finalize-still-alive') { $waitLeavesAlive = $true }
+        if ($outcome -eq 'finalize-drain-fail') { $drainThrows = $true }
+        if ($outcome -eq 'finalize-wait-throw') { $waitThrows = $true }
+        if ($outcome -eq 'finalize-missing-stderr' -or $outcome -eq 'fallback-dispose-fail') { $missingStandardError = $true }
+        if ($outcome -eq 'finalize-dispose-throw' -or $outcome -eq 'fallback-dispose-fail') { $disposeThrows = $true }
+        $proc = & $newConnectMockProcess $id $tail $false $killThrows $waitLeavesAlive $drainThrows $waitThrows $disposeThrows $missingStandardError
+        $session = & $newConnectMockSession $proc
+        $session.Outcome = $outcome
+        $script:ConnectMockSessions += $session
+        return $session
+    }
+    Set-Item function:Invoke-VpnConnectTimed -Value {
+        param(
+            $Session,
+            [string]$ConnectAddr,
+            $Cred,
+            $Config,
+            [string]$DuoInputFallback,
+            [string]$EffectiveDuo,
+            [string]$ConfiguredPushTarget,
+            [bool]$ShowCliOutput,
+            [int]$InitialConnectDelayMs = 500
+        )
+        $script:ConnectMockInvokeDelays += $InitialConnectDelayMs
+        if ($Session.Outcome -eq 'success') {
+            return @{ Connected = $true }
+        }
+        if ($Session.Outcome -in @('connect-startup-throw', 'connect-generic-throw')) {
+            throw 'vpncli exited before stdin write (connect) (exit 0).'
+        }
+        throw 'vpncli exited before stdin write (group) (exit 0).'
+    }
+    Set-Item function:Test-VpnCliStartupOnlyExit -Value {
+        param([string]$Text)
+        $id = if ($Text -match 'attempt-id:(\d+)') { $Matches[1] } else { '?' }
+        $script:ConnectMockEvents += "classify:$id"
+        return (& $connectOriginalFunctions['Test-VpnCliStartupOnlyExit'] -Text $Text)
+    }
+    Set-Item function:Write-VpnResultMarker -Value {
+        param([string]$State)
+        $script:ConnectMockMarkers += $State
+    }
+    Set-Item function:Write-CiscoLogDiagnostics -Value { param([string[]]$MaskValues = @()) }
+    Set-Item function:Write-VpnDiagnosticLogHint -Value { }
+    $script:VpnCliPath = $ps1Path
+
+    # Attempt 1 startup-only failure followed by another failed attempt.
+    & $resetConnectMockState 'double-failure' @('startup-throw', 'generic-throw')
+    try { $doubleFailureOutput = Connect-Vpn 6>&1 | Out-String } catch { $connectEscapedError = $_.Exception.Message }
+    $doubleFailureLogReady = $script:VpnDiagnosticLogPath -and (Test-Path -LiteralPath $script:VpnDiagnosticLogPath -PathType Leaf)
+    Assert-True $doubleFailureLogReady "Connect-Vpn created the expected file-backed diagnostic log"
+    $doubleFailureLog = if ($doubleFailureLogReady) { Get-Content -LiteralPath $script:VpnDiagnosticLogPath -Raw } else { "" }
+    Assert-Equal $script:ConnectMockSessionCount 2 "Connect-Vpn bounds startup-only retry at two attempts"
+    Assert-Equal ($script:ConnectMockInvokeDelays -join ',') '500,500' "Connect-Vpn uses a 500ms startup delay for both attempts"
+    Assert-True (-not $connectEscapedError) "Connect-Vpn contains the second-attempt exception"
+    Assert-Equal ($script:ConnectMockMarkers -join ',') 'FAILED' "Connect-Vpn emits exactly one FAILED marker after retry exhaustion"
+    Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '1,2' "Connect-Vpn disposes both failed sessions exactly once"
+    Assert-True ($script:ConnectMockSessions[0].OutputDrained -and $script:ConnectMockSessions[1].OutputDrained) "Connect-Vpn drains both failed sessions"
+    Assert-Equal ([regex]::Matches($doubleFailureLog, 'STARTUP_SENTINEL').Count) 1 "Startup-only full tail appears once in diagnostic log"
+    Assert-Equal ([regex]::Matches($doubleFailureLog, 'generic non-startup raw output').Count) 1 "Generic full tail appears once in diagnostic log"
+    Assert-Equal ([regex]::Matches($doubleFailureLog, 'vpncli output \(attempt [12]\)').Count) 2 "Each failed attempt has one titled diagnostic section"
+    Assert-True ($doubleFailureLog -notmatch 'rw335|secret') "Attempt diagnostic log masks credentials"
+
+    # Attempt 1 startup-only failure followed by a successful retry.
+    & $resetConnectMockState 'retry-success' @('startup-throw', 'success')
+    $retrySuccessOutput = Connect-Vpn 6>&1 | Out-String
+    Assert-Equal $script:ConnectMockSessionCount 2 "Connect-Vpn retry success uses exactly two attempts"
+    Assert-Equal ($script:ConnectMockMarkers -join ',') 'CONNECTED' "Connect-Vpn emits exactly one CONNECTED marker after retry success"
+    Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '1,2' "Connect-Vpn disposes both retry-success sessions exactly once"
+
+    # The Cisco 5.1.16 startup-only failure can occur before the first connect write.
+    & $resetConnectMockState 'connect-retry-success' @('connect-startup-throw', 'success')
+    $connectRetrySuccessOutput = Connect-Vpn 6>&1 | Out-String
+    Assert-Equal $script:ConnectMockSessionCount 2 "Connect-Vpn retries a startup-only connect-stage exit once"
+    Assert-Equal ($script:ConnectMockInvokeDelays -join ',') '500,500' "Connect-stage retry keeps the 500ms startup delay"
+    Assert-Equal ($script:ConnectMockMarkers -join ',') 'CONNECTED' "Connect-stage retry emits one CONNECTED marker after success"
+    Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '1,2' "Connect-Vpn disposes both connect-stage retry sessions exactly once"
+
+    # Cisco UI and generic group failures are not startup-only and must not retry.
+    foreach ($nonRetryCase in @(
+        @{ Name = 'gui'; Outcome = 'gui-throw'; Pattern = 'Cisco Secure Client GUI is still using the VPN function' },
+        @{ Name = 'generic'; Outcome = 'generic-throw'; Pattern = 'vpncli exited before login prompts' },
+        @{ Name = 'connect-generic'; Outcome = 'connect-generic-throw'; Pattern = 'vpncli exited before stdin write \(connect\)' }
+    )) {
+        & $resetConnectMockState "nonretry-$($nonRetryCase.Name)" @($nonRetryCase.Outcome)
+        $nonRetryOutput = Connect-Vpn 6>&1 | Out-String
+        Assert-Equal $script:ConnectMockSessionCount 1 "Connect-Vpn does not retry $($nonRetryCase.Name) early failure"
+        Assert-Equal ($script:ConnectMockMarkers -join ',') 'FAILED' "Connect-Vpn emits one FAILED marker for $($nonRetryCase.Name) early failure"
+        Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '1' "Connect-Vpn disposes $($nonRetryCase.Name) failure session once"
+        Assert-Match $nonRetryOutput $nonRetryCase.Pattern "Connect-Vpn preserves $($nonRetryCase.Name) diagnostics"
+    }
+
+    # Failed finalization never retries, and fallback disposal runs exactly once.
+    foreach ($finalizeCase in @(
+        @{ Name = 'finalize-kill-throw'; FallbackSucceeds = $false },
+        @{ Name = 'finalize-still-alive'; FallbackSucceeds = $false },
+        @{ Name = 'finalize-wait-throw'; FallbackSucceeds = $false },
+        @{ Name = 'finalize-drain-fail'; FallbackSucceeds = $true },
+        @{ Name = 'finalize-missing-stderr'; FallbackSucceeds = $true },
+        @{ Name = 'finalize-dispose-throw'; FallbackSucceeds = $false },
+        @{ Name = 'fallback-dispose-fail'; FallbackSucceeds = $false }
+    )) {
+        & $resetConnectMockState $finalizeCase.Name @($finalizeCase.Name)
+        $finalizeOutput = Connect-Vpn 6>&1 | Out-String
+        Assert-Equal $script:ConnectMockSessionCount 1 "Connect-Vpn does not retry after $($finalizeCase.Name)"
+        Assert-Equal ($script:ConnectMockMarkers -join ',') 'FAILED' "Connect-Vpn emits one FAILED marker after $($finalizeCase.Name)"
+        Assert-Match $finalizeOutput 'could not safely finalize' "Connect-Vpn reports finalization failure for $($finalizeCase.Name)"
+        if ($finalizeCase.FallbackSucceeds) {
+            Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '1' "Connect-Vpn fallback disposes once after $($finalizeCase.Name)"
+        } else {
+            Assert-Equal ($script:ConnectMockDisposedSessions -join ',') '' "Connect-Vpn does not claim disposal after failed fallback $($finalizeCase.Name)"
+            Assert-Match $finalizeOutput 'fallback cleanup failed.*manual cleanup may be required' "Connect-Vpn warns about live/manual cleanup after $($finalizeCase.Name)"
+        }
+    }
+} catch {
+    Assert-True $false "Connect-Vpn orchestration test block raised unexpected exception: $($_.Exception.Message)"
+} finally {
+    $script:VpnCliPath = $origConnectVpnCliPath
+    $script:VpnDiagnosticLogPath = $origConnectDiagnosticLogPath
+    $script:VpnDiagnosticLogDir = $origConnectDiagnosticLogDir
+    foreach ($name in $connectMockNames) {
+        Set-Item -Path "function:$name" -Value $connectOriginalFunctions[$name]
+    }
+    Remove-Item -LiteralPath $connectDiagTestDir -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($variableName in @(
+        'ConnectMockAttemptOutcomes',
+        'ConnectMockSessionCount',
+        'ConnectMockInvokeDelays',
+        'ConnectMockMarkers',
+        'ConnectMockEvents',
+        'ConnectMockDisposedSessions',
+        'ConnectMockSessions',
+        'connectOriginalFunctions',
+        'origConnectVpnCliPath',
+        'origConnectDiagnosticLogPath',
+        'origConnectDiagnosticLogDir',
+        'connectDiagTestDir',
+        'newConnectMockStream',
+        'newConnectMockWriter',
+        'newConnectMockProcess',
+        'newConnectMockSession',
+        'resetConnectMockState',
+        'connectEscapedError',
+        'doubleFailureOutput',
+        'doubleFailureLog',
+        'doubleFailureLogReady',
+        'retrySuccessOutput',
+        'connectRetrySuccessOutput',
+        'nonRetryOutput',
+        'finalizeOutput',
+        'connectMockNames',
+        'startupOnlyExitText',
+        'ciscoUiBlockedText',
+        'proc',
+        'session',
+        'result',
+        'helperError',
+        'fallbackResult',
+        'processParams',
+        'failureCase',
+        'nonRetryCase',
+        'finalizeCase'
+    )) {
+        Remove-Variable -Name $variableName -Scope Script -ErrorAction SilentlyContinue
+    }
+    Remove-Variable -Name name,variableName -Scope Script -ErrorAction SilentlyContinue
+}
+Assert-Equal @(Get-Variable -Name 'ConnectMock*' -Scope Script -ErrorAction SilentlyContinue).Count 0 "Connect-Vpn tests remove all ConnectMock script globals"
+Assert-True (-not (Get-Variable -Name connectMockNames -Scope Script -ErrorAction SilentlyContinue)) "Connect-Vpn tests remove orchestration mock state"
+} catch {
+    Assert-True $false "Connect-Vpn finalization test setup/runtime raised unexpected exception: $($_.Exception.Message)"
+} finally {
+    if (Get-Variable -Name origConnectVpnCliPath -Scope Script -ErrorAction SilentlyContinue) {
+        $script:VpnCliPath = $origConnectVpnCliPath
+    }
+    if (Get-Variable -Name origConnectDiagnosticLogPath -Scope Script -ErrorAction SilentlyContinue) {
+        $script:VpnDiagnosticLogPath = $origConnectDiagnosticLogPath
+    }
+    if (Get-Variable -Name origConnectDiagnosticLogDir -Scope Script -ErrorAction SilentlyContinue) {
+        $script:VpnDiagnosticLogDir = $origConnectDiagnosticLogDir
+    }
+    if (Get-Variable -Name connectDiagTestDir -Scope Script -ErrorAction SilentlyContinue) {
+        Remove-Item -LiteralPath $connectDiagTestDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $VerbosePreference = $connectOriginalVerbosePreference
+    if ($connectHadVpnDebug) {
+        $env:VPN_DEBUG = $connectOriginalVpnDebug
+    } else {
+        Remove-Item Env:VPN_DEBUG -ErrorAction SilentlyContinue
+    }
+    foreach ($outerCleanupName in @(
+        'ConnectMockAttemptOutcomes',
+        'ConnectMockSessionCount',
+        'ConnectMockInvokeDelays',
+        'ConnectMockMarkers',
+        'ConnectMockEvents',
+        'ConnectMockDisposedSessions',
+        'ConnectMockSessions',
+        'newConnectMockStream',
+        'newConnectMockWriter',
+        'newConnectMockProcess',
+        'newConnectMockSession',
+        'connectHadVpnDebug',
+        'connectOriginalVpnDebug',
+        'connectOriginalVerbosePreference'
+    )) {
+        Remove-Variable -Name $outerCleanupName -Scope Script -ErrorAction SilentlyContinue
+    }
+    Remove-Variable -Name outerCleanupName -Scope Script -ErrorAction SilentlyContinue
+}
+
 $logHitDir = Join-Path $env:TEMP "vpn-log-hit-$(Get-Random)"
 $logTailDir = Join-Path $env:TEMP "vpn-log-tail-$(Get-Random)"
 try {
@@ -666,6 +1140,7 @@ Assert-True ($scriptText -notmatch 'No vpncli MFA menu text was captured before 
 Assert-True ($scriptText -notmatch 'Falling back to the default DUO push option \(1\)') "PowerShell script no longer prints explicit fallback-to-1 text"
 Assert-True ($scriptText -notmatch 'No explicit DUO push menu detected; defaulting to option 1') "PowerShell script no longer prints generic menu-miss fallback text"
 Assert-Match $scriptText 'Stop-VpnCliForFailureAndDrain' "Failure path drains vpncli output after stopping process"
+Assert-True ($scriptText -notmatch '\[System\.Threading\.Tasks\.Task\]::Run') "vpncli output is captured after exit without background pipe readers"
 Assert-Match $scriptText 'recent vpncli MFA buffer' "PowerShell script prints raw MFA buffer diagnostics"
 Assert-Match $scriptText 'Cisco log diagnostics' "PowerShell script prints Cisco log diagnostics"
 Assert-True ($scriptText -notmatch "Please tap 'Approve' on your DUO mobile push") "PowerShell script no longer prints duplicate push approval reminder"
@@ -680,7 +1155,7 @@ Assert-Match $timingScript 'Invoke-VpnConnectTimedMirror' "Timing script defines
 Assert-Match $timingScript 'Wait-SleepWithProbe' "Timing script probes buffer during fixed sleeps"
 Assert-Match $timingScript 'timing-reports' "Timing script writes reports under timing-reports"
 Assert-Match $timingScript 'pre_connect    = 500' "Timing recommendations map pre_connect to 500ms"
-Assert-Match $timingScript 'after_connect  = 1500' "Timing recommendations map after_connect to 1500ms"
+Assert-Match $timingScript 'after_connect  = 500' "Timing recommendations map after_connect to 500ms"
 Assert-Match $timingScript 'MenuWaitSeconds = 1' "Timing mirror uses 1s group menu wait"
 Assert-Match $timingScript 'Get-TimingRecommendations' "Timing script generates sleep recommendations"
 
@@ -693,6 +1168,8 @@ if (Test-Path $timingCmdPath) {
 }
 
 $guiScript = Get-Content (Join-Path $PSScriptRoot "..\tools\vpn-gui.py") -Raw
+Assert-Match $guiScript ([regex]::Escape('POWERSHELL_EXE = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")')) "GUI uses the fixed PowerShell 7 path"
+Assert-True ($guiScript -notmatch 'WindowsPowerShell|else\s+"powershell"') "GUI does not fall back to Windows PowerShell 5.1"
 Assert-True ($guiScript -notmatch '"sms"|SMS') "GUI no longer offers sms"
 Assert-True ($guiScript -notmatch 'NonInteractiveMfa') "GUI connect no longer passes NonInteractiveMfa"
 Assert-Match $guiScript 'VPN_RESULT=\(CONNECTED\|DISCONNECTED\|FAILED\|TIMEOUT\)' "GUI parser accepts disconnect marker"
