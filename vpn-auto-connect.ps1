@@ -2297,7 +2297,7 @@ function Write-StepProgress([string]`$Msg) {
 `$tunnelFlag = '$($tunnelFlagPath -replace "'", "''")'
 Write-StepProgress '[1/6] Connecting to server...'
 Write-VpnCliLine ('connect ' + (Read-VpnCliValue (Join-Path `$dir 'connect.txt')))
-Start-Sleep -Milliseconds 1500
+Start-Sleep -Milliseconds 500
 Write-StepProgress '[2/6] Selecting group...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'group.txt'))
 Start-Sleep -Milliseconds 500

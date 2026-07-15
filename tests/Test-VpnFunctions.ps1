@@ -193,6 +193,17 @@ if (Test-Path $cmdPath) {
     Write-Host "  [SKIP] vpn-connect.cmd not found" -ForegroundColor Yellow
 }
 
+$fixedPwshPathPattern = [regex]::Escape('C:\Program Files\PowerShell\7\pwsh.exe')
+$powerShellCmdFiles = @(Get-ChildItem (Join-Path $PSScriptRoot '..\cmd') -Filter '*.cmd' | Where-Object {
+    (Get-Content $_.FullName -Raw) -match '-NoProfile\s+-ExecutionPolicy\s+Bypass'
+})
+Assert-True ($powerShellCmdFiles.Count -gt 0) "PowerShell cmd launchers are present"
+foreach ($powerShellCmdFile in $powerShellCmdFiles) {
+    $powerShellCmdContent = Get-Content $powerShellCmdFile.FullName -Raw
+    Assert-Match $powerShellCmdContent $fixedPwshPathPattern "$($powerShellCmdFile.Name) uses the fixed PowerShell 7 path"
+    Assert-True ($powerShellCmdContent -notmatch '(?im)^\s*@?powershell(?:\.exe)?\s') "$($powerShellCmdFile.Name) does not launch Windows PowerShell 5.1"
+}
+
 # ============================================================
 Write-Host "`n=== Command Consolidation ===" -ForegroundColor Cyan
 # ============================================================
@@ -644,7 +655,7 @@ Set-Item -Path function:Test-VpnConnectedByIp -Value $origTestVpnConnectedByIp
 
 # DUO wait timing and tunnel diagnostics
 $scriptText = Get-Content $ps1Path -Raw
-Assert-Match $scriptText 'Waiting for DUO approval \(up to 50s\)' "DUO wait message uses 50s"
+Assert-Match $scriptText '\$duoWaitMs = 50000' "DUO wait remains 50s"
 Assert-Match $scriptText 'Wait-ForVpnTunnelAfterMfa[\s\S]*MaxSeconds = 50' "Post-MFA tunnel wait uses 50s"
 Assert-Match $scriptText 'BannerFirstSendSeconds = 2' "Post-MFA banner confirmation starts after 2s"
 Assert-Match $scriptText "StepLabel 'banner-certificate'" "Post-MFA banner/certificate y retry exists"
@@ -652,7 +663,7 @@ Assert-Match $scriptText 'Start-Sleep -Milliseconds 500' "MFA pre-wait uses 500m
 Assert-Match $scriptText 'MenuWaitSeconds = 1' "Group menu wait defaults to 1s"
 Assert-Match $scriptText 'function Wait-ForVpnGroupMenuOptions[\s\S]*WaitSeconds = 1' "Wait-ForVpnGroupMenuOptions defaults to 1s"
 Assert-Match $scriptText "StepLabel 'exit-on-tunnel'" "Tunnel UP sends exit to vpncli before read_output"
-Assert-Match $scriptText '-ReadSeconds 3' "Success path uses ReadSeconds 3"
+Assert-Match $scriptText 'Complete-VpnConnectResult[\s\S]*-Connected \$connected' "Pipe success path completes with the detected tunnel state"
 Assert-True ($scriptText -notmatch 'function Wait-ForDuoPushOptions') "Wait-ForDuoPushOptions helper removed"
 Assert-True ($scriptText -notmatch 'function Select-DuoPushOption') "Select-DuoPushOption removed"
 Assert-True ($scriptText -notmatch 'function Get-DuoPushOptions') "Get-DuoPushOptions removed"
@@ -680,7 +691,7 @@ Assert-Match $timingScript 'Invoke-VpnConnectTimedMirror' "Timing script defines
 Assert-Match $timingScript 'Wait-SleepWithProbe' "Timing script probes buffer during fixed sleeps"
 Assert-Match $timingScript 'timing-reports' "Timing script writes reports under timing-reports"
 Assert-Match $timingScript 'pre_connect    = 500' "Timing recommendations map pre_connect to 500ms"
-Assert-Match $timingScript 'after_connect  = 1500' "Timing recommendations map after_connect to 1500ms"
+Assert-Match $timingScript 'after_connect  = 500' "Timing recommendations map after_connect to 500ms"
 Assert-Match $timingScript 'MenuWaitSeconds = 1' "Timing mirror uses 1s group menu wait"
 Assert-Match $timingScript 'Get-TimingRecommendations' "Timing script generates sleep recommendations"
 
@@ -693,6 +704,8 @@ if (Test-Path $timingCmdPath) {
 }
 
 $guiScript = Get-Content (Join-Path $PSScriptRoot "..\tools\vpn-gui.py") -Raw
+Assert-Match $guiScript ([regex]::Escape('POWERSHELL_EXE = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")')) "GUI uses the fixed PowerShell 7 path"
+Assert-True ($guiScript -notmatch 'WindowsPowerShell|else\s+"powershell"') "GUI does not fall back to Windows PowerShell 5.1"
 Assert-True ($guiScript -notmatch '"sms"|SMS') "GUI no longer offers sms"
 Assert-True ($guiScript -notmatch 'NonInteractiveMfa') "GUI connect no longer passes NonInteractiveMfa"
 Assert-Match $guiScript 'VPN_RESULT=\(CONNECTED\|DISCONNECTED\|FAILED\|TIMEOUT\)' "GUI parser accepts disconnect marker"

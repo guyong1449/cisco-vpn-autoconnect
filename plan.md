@@ -21,7 +21,7 @@
 | 步骤 | 延迟 | 说明 |
 |------|------|------|
 | 启动后 | **500ms** | 首条 stdin 前 |
-| `[1/6] connect` 后 | **1500ms** | 等待服务器响应 |
+| `[1/6] connect` 后 | **500ms** | 等待服务器响应 |
 | `[1/6]` 与 `[2/6]` 之间 | 最多 **1s**（额外） | `Get-VpnGroupSelection` → `Wait-ForVpnGroupMenuOptions`，每 **250ms** 轮询组菜单 |
 | `[2/6] group` 后 | **500ms** | |
 | `[3/6] username` 后 | **500ms** | |
@@ -149,7 +149,7 @@ sequenceDiagram
     participant Tunnel as 隧道/IP检测
 
     Script->>vpncli: 启动后等500ms
-    Script->>vpncli: connect (等1500ms)
+    Script->>vpncli: connect (等500ms)
     Note over Script: 组菜单解析最多1s
     Script->>vpncli: group (等500ms)
     Script->>vpncli: username (等500ms)
