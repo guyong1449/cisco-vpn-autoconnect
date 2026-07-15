@@ -1353,7 +1353,7 @@ function Normalize-DuoPushTarget {
 }
 
 function Test-VpnDiagnosticVerboseConsole {
-    return ($env:VPN_DEBUG -eq '1') -or ($VerbosePreference -eq 'Continue')
+    return ($VerbosePreference -eq 'Continue')
 }
 
 function Get-VpnDiagnosticLogDisplayPath {
@@ -1396,6 +1396,15 @@ function Write-VpnDiagnosticLogSection {
         Initialize-VpnConnectDiagnosticLog
     }
     Add-Content -Path $script:VpnDiagnosticLogPath -Value @("", "--- $Title ---", $Body, "") -Encoding UTF8
+}
+
+function Write-VpnDiagnosticLogLine {
+    param([string]$Line)
+    if (-not $Line) { return }
+    if (-not $script:VpnDiagnosticLogPath) {
+        Initialize-VpnConnectDiagnosticLog
+    }
+    Add-Content -Path $script:VpnDiagnosticLogPath -Value $Line -Encoding UTF8
 }
 
 function Write-VpnDiagnosticLogHint {
@@ -2446,7 +2455,6 @@ function Invoke-VpnCliRunnerCmd {
                     if ($null -eq $line) { break }
                     [System.Threading.Monitor]::Enter($stdoutSync)
                     try { [void]$stdoutBuffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($stdoutSync) }
-                    if ($ShowOutput) { Write-Host $line }
                 }
             } catch { }
         })
@@ -2519,8 +2527,6 @@ function Invoke-VpnCliRunnerCmd {
 
         $output = (Get-VpnCliRunnerStreamText -Buffer $stdoutBuffer -SyncRoot $stdoutSync) +
             (Get-VpnCliRunnerStreamText -Buffer $stderrBuffer -SyncRoot $stderrSync)
-        if ($ShowOutput -and $output) { Write-Host $output }
-
         return @{
             Output         = $output
             ExitCode       = $proc.ExitCode
@@ -2632,7 +2638,6 @@ function New-VpnCliSession {
                 if ($null -eq $line) { break }
                 [System.Threading.Monitor]::Enter($sync)
                 try { [void]$buffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($sync) }
-                if ($ShowOutput) { Write-Host $line }
             }
         } catch { }
     })
@@ -2643,7 +2648,6 @@ function New-VpnCliSession {
                 if ($null -eq $line) { break }
                 [System.Threading.Monitor]::Enter($sync)
                 try { [void]$buffer.AppendLine($line) } finally { [System.Threading.Monitor]::Exit($sync) }
-                if ($ShowOutput) { Write-Host $line }
             }
         } catch { }
     })
@@ -2667,7 +2671,7 @@ function Write-VpnConnectResult {
         [bool]$ShowCliOutput,
         [string]$ExpectedServer = ""
     )
-    if (-not $ShowCliOutput -and $Output) {
+    if ($Output) {
         Write-VpnDiagnosticLogSection -Title 'vpncli output (connect result)' -Body $Output
     }
     $vpnAdapter = Get-VpnTunnelAddress
@@ -2852,8 +2856,6 @@ function Complete-VpnConnectResult {
         Write-CiscoLogDiagnostics -MaskValues $DiagnosticMaskValues
         Write-VpnCliTail -Output $Output -Force
         Write-VpnDiagnosticLogHint
-    } else {
-        Clear-VpnConnectDiagnosticLog
     }
     return @{ Connected = $Connected; CertAccepted = $true; AuthFailed = $false }
 }
@@ -2905,14 +2907,14 @@ function Invoke-VpnConnectCmdPipe {
         $duoInput = $DuoInputFallback
     }
 
-    Write-Host "[->] Starting VPN connection..." -ForegroundColor Cyan
+    Write-VpnDiagnosticLogLine "[->] Starting VPN connection..."
     if ($EffectiveDuo -ne "passcode") {
-        Write-Host "[>>] Waiting for DUO approval — approve on your phone when prompted..." -ForegroundColor Yellow
+        Write-VpnDiagnosticLogLine "[>>] Waiting for DUO approval — approve on your phone when prompted..."
     }
 
     $stepCallback = {
         param([string]$msg)
-        Write-Host $msg -ForegroundColor Gray
+        Write-VpnDiagnosticLogLine $msg
     }
 
     # Must cover writer MFA wait (15s) + DUO/tunnel wait (50s) + connect steps.
@@ -3057,7 +3059,7 @@ function Connect-Vpn {
     Write-Host "[..] Connecting..." -ForegroundColor Yellow
     Write-Host "[*] Automated mode: do not type here; script sends all vpncli input." -ForegroundColor DarkGray
     if ($showCliOutput) {
-        Write-Host "[*] VPN_DEBUG: vpncli log prints after steps complete (mid-connect read would block)." -ForegroundColor DarkGray
+        Write-VpnDiagnosticLogLine "[*] VPN_DEBUG enabled; vpncli output is recorded in this log."
     }
 
     $connectAddr = $server
