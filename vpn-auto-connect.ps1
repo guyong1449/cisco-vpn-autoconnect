@@ -2277,7 +2277,6 @@ function New-VpnCliStreamRunner {
     $tunnelFlagPath = Join-Path $tempDir 'tunnel-ready.flag'
     $progressFilePath = Join-Path $tempDir 'step-progress.txt'
     $duoWaitMs = 50000
-    $bannerRetries = if ($EffectiveDuo -eq 'passcode') { 3 } else { 5 }
 
     $writerPath = Join-Path $tempDir 'writer.ps1'
     $writerContent = @"
@@ -2317,18 +2316,25 @@ Start-Sleep -Milliseconds 500
 Write-StepProgress '[4/6] Sending password...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'pass.txt'))
 Write-StepProgress '[5/6] Waiting for MFA menu...'
-[void](Wait-ForFlag -Path `$mfaFlag -MaxMs 15000 -PollMs 200)
+    [void](Wait-ForFlag -Path `$mfaFlag -MaxMs 500 -PollMs 200)
 Write-StepProgress '[5/6] Sending DUO option...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'duo.txt'))
 Write-StepProgress '[>>] Waiting for DUO approval...'
-[void](Wait-ForFlag -Path `$tunnelFlag -MaxMs $duoWaitMs -PollMs 300)
-if (-not (Test-Path -LiteralPath `$tunnelFlag)) {
-    Write-StepProgress '[6/6] Accepting banner/certificate...'
-    for (`$i = 0; `$i -lt $bannerRetries; `$i++) {
+`$duoWait = [System.Diagnostics.Stopwatch]::StartNew()
+`$lastBannerSecond = -1
+`$bannerProgressWritten = `$false
+while (`$duoWait.ElapsedMilliseconds -lt $duoWaitMs) {
+    if (Test-Path -LiteralPath `$tunnelFlag) { break }
+    `$elapsedSecond = [int][Math]::Floor(`$duoWait.Elapsed.TotalSeconds)
+    if (`$elapsedSecond -ge 2 -and `$elapsedSecond -ne `$lastBannerSecond) {
+        if (-not `$bannerProgressWritten) {
+            Write-StepProgress '[6/6] Accepting banner/certificate...'
+            `$bannerProgressWritten = `$true
+        }
         Write-VpnCliLine 'y'
-        Start-Sleep -Seconds 1
-        if (Test-Path -LiteralPath `$tunnelFlag) { break }
+        `$lastBannerSecond = `$elapsedSecond
     }
+    Start-Sleep -Milliseconds 300
 }
 Write-VpnCliLine 'exit'
 "@
@@ -2902,6 +2908,9 @@ function Invoke-VpnConnectCmdPipe {
     $stepCallback = {
         param([string]$msg)
         Write-VpnDiagnosticLogLine $msg
+        # This is runner progress from a sidecar file, not vpncli stdout, so it is
+        # safe to stream to the GUI without blocking interactive authentication.
+        Write-Host $msg -ForegroundColor Gray
     }
 
     # Must cover writer MFA wait (15s) + DUO/tunnel wait (50s) + connect steps.
