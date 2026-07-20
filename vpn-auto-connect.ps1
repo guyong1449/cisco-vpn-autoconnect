@@ -1855,11 +1855,11 @@ function Test-VpnConnectedForStatus {
         $resolvedServer = [string]$stats.Server
     }
     $vpnAdapter = Get-VpnTunnelAddress
+    # vpncli stats can outlive a failed/disconnected session; status is connected
+    # only while Windows exposes a live VPN tunnel address.
+    if (-not $vpnAdapter) { return $false }
     if ($resolvedServer -and (Test-VpnServerMatchesConfiguredProfile -Server $resolvedServer)) {
-        if ($vpnAdapter) { return $true }
-        if ($stats.State -match '(^|[^A-Za-z])(Connected|Established)($|[^A-Za-z])|已连接|已連線') { return $true }
-        if ($stats.ClientIP -and $stats.ClientIP -notmatch '^0\.0\.0\.0\s*$|^\s*$') { return $true }
-        return $false
+        return $true
     }
 
     $fallbackServer = Get-VpnStatusFallbackServer
@@ -2000,8 +2000,9 @@ function Test-VpnSessionConnected {
 }
 
 function Test-VpnConnectedByIp {
-    if (Get-VpnTunnelAddress) { return $true }
-    return (Test-VpnSessionConnected)
+    # vpncli stats can retain a previous session's state/IP briefly after a failed
+    # authentication attempt. Only a live tunnel adapter proves this connection.
+    return [bool](Get-VpnTunnelAddress)
 }
 
 function Get-VpnTunnelDiagnosticsText {
@@ -2276,7 +2277,6 @@ function New-VpnCliStreamRunner {
     $tunnelFlagPath = Join-Path $tempDir 'tunnel-ready.flag'
     $progressFilePath = Join-Path $tempDir 'step-progress.txt'
     $duoWaitMs = 50000
-    $bannerRetries = if ($EffectiveDuo -eq 'passcode') { 3 } else { 5 }
 
     $writerPath = Join-Path $tempDir 'writer.ps1'
     $writerContent = @"
@@ -2316,18 +2316,25 @@ Start-Sleep -Milliseconds 500
 Write-StepProgress '[4/6] Sending password...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'pass.txt'))
 Write-StepProgress '[5/6] Waiting for MFA menu...'
-[void](Wait-ForFlag -Path `$mfaFlag -MaxMs 15000 -PollMs 200)
+    [void](Wait-ForFlag -Path `$mfaFlag -MaxMs 500 -PollMs 200)
 Write-StepProgress '[5/6] Sending DUO option...'
 Write-VpnCliLine (Read-VpnCliValue (Join-Path `$dir 'duo.txt'))
 Write-StepProgress '[>>] Waiting for DUO approval...'
-[void](Wait-ForFlag -Path `$tunnelFlag -MaxMs $duoWaitMs -PollMs 300)
-if (-not (Test-Path -LiteralPath `$tunnelFlag)) {
-    Write-StepProgress '[6/6] Accepting banner/certificate...'
-    for (`$i = 0; `$i -lt $bannerRetries; `$i++) {
+`$duoWait = [System.Diagnostics.Stopwatch]::StartNew()
+`$lastBannerSecond = -1
+`$bannerProgressWritten = `$false
+while (`$duoWait.ElapsedMilliseconds -lt $duoWaitMs) {
+    if (Test-Path -LiteralPath `$tunnelFlag) { break }
+    `$elapsedSecond = [int][Math]::Floor(`$duoWait.Elapsed.TotalSeconds)
+    if (`$elapsedSecond -ge 2 -and `$elapsedSecond -ne `$lastBannerSecond) {
+        if (-not `$bannerProgressWritten) {
+            Write-StepProgress '[6/6] Accepting banner/certificate...'
+            `$bannerProgressWritten = `$true
+        }
         Write-VpnCliLine 'y'
-        Start-Sleep -Seconds 1
-        if (Test-Path -LiteralPath `$tunnelFlag) { break }
+        `$lastBannerSecond = `$elapsedSecond
     }
+    Start-Sleep -Milliseconds 300
 }
 Write-VpnCliLine 'exit'
 "@
@@ -2666,7 +2673,6 @@ function New-VpnCliSession {
 
 function Write-VpnConnectResult {
     param(
-        [bool]$Connected,
         [string]$Output,
         [bool]$ShowCliOutput,
         [string]$ExpectedServer = ""
@@ -2684,16 +2690,6 @@ function Write-VpnConnectResult {
             Write-Host "[OK] VPN connected: $server (IP: $($vpnAdapter.IPAddress))" -ForegroundColor Green
         } else {
             Write-Host "[OK] VPN connected (IP: $($vpnAdapter.IPAddress))" -ForegroundColor Green
-        }
-        return $true
-    }
-    if ($Connected -or ($Output -match 'Connected')) {
-        $stats = Get-VpnSessionStats
-        $server = Resolve-VpnStatusServer -Stats $stats -FallbackServer $ExpectedServer
-        if ($server) {
-            Write-Host "[OK] VPN connected: $server" -ForegroundColor Green
-        } else {
-            Write-Host "[OK] VPN connected" -ForegroundColor Green
         }
         return $true
     }
@@ -2821,7 +2817,6 @@ function Stop-VpnCliForFailureAndDrain {
 function Complete-VpnConnectResult {
     param(
         [string]$Output,
-        [bool]$Connected,
         [bool]$ShowCliOutput,
         [switch]$PushPath,
         [string[]]$DiagnosticMaskValues = @(),
@@ -2845,8 +2840,7 @@ function Complete-VpnConnectResult {
         Write-VpnDiagnosticLogHint
         return @{ Connected = $false; CertAccepted = $false; AuthFailed = $true }
     }
-    if (Test-VpnConnectedByIp) { $Connected = $true }
-    $Connected = Write-VpnConnectResult -Connected $Connected -Output $Output -ShowCliOutput $ShowCliOutput -ExpectedServer $ExpectedServer
+    $Connected = Write-VpnConnectResult -Output $Output -ShowCliOutput $ShowCliOutput -ExpectedServer $ExpectedServer
     if (-not $Connected) {
         if ($PushPath) {
             Write-DuoPromptDiagnostics -Text $Output -MaskValues $DiagnosticMaskValues
@@ -2863,7 +2857,6 @@ function Complete-VpnConnectResult {
 function Complete-VpnConnectTimed {
     param(
         $Session,
-        [bool]$Connected,
         [bool]$ShowCliOutput,
         [int]$ReadSeconds = 15,
         [switch]$PushPath,
@@ -2872,7 +2865,7 @@ function Complete-VpnConnectTimed {
     )
     Read-VpnCliOutputFinal -Session $Session -MaxSeconds $ReadSeconds
     $output = Get-VpnSessionText -Session $Session
-    $result = Complete-VpnConnectResult -Output $output -Connected $Connected -ShowCliOutput $ShowCliOutput -PushPath:$PushPath -DiagnosticMaskValues $DiagnosticMaskValues -ExpectedServer $ExpectedServer
+    $result = Complete-VpnConnectResult -Output $output -ShowCliOutput $ShowCliOutput -PushPath:$PushPath -DiagnosticMaskValues $DiagnosticMaskValues -ExpectedServer $ExpectedServer
     if (-not $result.Connected) {
         Stop-VpnCliForFailureAndDrain -Session $Session
         $output = Get-VpnSessionText -Session $Session
@@ -2915,6 +2908,9 @@ function Invoke-VpnConnectCmdPipe {
     $stepCallback = {
         param([string]$msg)
         Write-VpnDiagnosticLogLine $msg
+        # This is runner progress from a sidecar file, not vpncli stdout, so it is
+        # safe to stream to the GUI without blocking interactive authentication.
+        Write-Host $msg -ForegroundColor Gray
     }
 
     # Must cover writer MFA wait (15s) + DUO/tunnel wait (50s) + connect steps.
@@ -2922,9 +2918,7 @@ function Invoke-VpnConnectCmdPipe {
     $pipeResult = Invoke-VpnCliStreamPipe -ConnectAddr $ConnectAddr -GroupSel $groupSel -Username $Cred.Username `
         -Password $Cred.Password -DuoInput $duoInput -EffectiveDuo $EffectiveDuo -ShowCliOutput $ShowCliOutput `
         -PollTunnelMs 300 -MaxWaitSeconds $maxWaitSeconds -StepCallback $stepCallback
-    $connected = [bool]$pipeResult.ConnectedEarly
-    if (-not $connected) { $connected = (Test-VpnConnectedByIp) }
-    return Complete-VpnConnectResult -Output $pipeResult.Output -Connected $connected -ShowCliOutput $ShowCliOutput -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues -ExpectedServer $Cred.Server
+    return Complete-VpnConnectResult -Output $pipeResult.Output -ShowCliOutput $ShowCliOutput -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues -ExpectedServer $Cred.Server
 }
 
 function Invoke-VpnConnectTimed {
