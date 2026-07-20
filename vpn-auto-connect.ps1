@@ -1855,11 +1855,11 @@ function Test-VpnConnectedForStatus {
         $resolvedServer = [string]$stats.Server
     }
     $vpnAdapter = Get-VpnTunnelAddress
+    # vpncli stats can outlive a failed/disconnected session; status is connected
+    # only while Windows exposes a live VPN tunnel address.
+    if (-not $vpnAdapter) { return $false }
     if ($resolvedServer -and (Test-VpnServerMatchesConfiguredProfile -Server $resolvedServer)) {
-        if ($vpnAdapter) { return $true }
-        if ($stats.State -match '(^|[^A-Za-z])(Connected|Established)($|[^A-Za-z])|已连接|已連線') { return $true }
-        if ($stats.ClientIP -and $stats.ClientIP -notmatch '^0\.0\.0\.0\s*$|^\s*$') { return $true }
-        return $false
+        return $true
     }
 
     $fallbackServer = Get-VpnStatusFallbackServer
@@ -2000,8 +2000,9 @@ function Test-VpnSessionConnected {
 }
 
 function Test-VpnConnectedByIp {
-    if (Get-VpnTunnelAddress) { return $true }
-    return (Test-VpnSessionConnected)
+    # vpncli stats can retain a previous session's state/IP briefly after a failed
+    # authentication attempt. Only a live tunnel adapter proves this connection.
+    return [bool](Get-VpnTunnelAddress)
 }
 
 function Get-VpnTunnelDiagnosticsText {
@@ -2666,7 +2667,6 @@ function New-VpnCliSession {
 
 function Write-VpnConnectResult {
     param(
-        [bool]$Connected,
         [string]$Output,
         [bool]$ShowCliOutput,
         [string]$ExpectedServer = ""
@@ -2684,16 +2684,6 @@ function Write-VpnConnectResult {
             Write-Host "[OK] VPN connected: $server (IP: $($vpnAdapter.IPAddress))" -ForegroundColor Green
         } else {
             Write-Host "[OK] VPN connected (IP: $($vpnAdapter.IPAddress))" -ForegroundColor Green
-        }
-        return $true
-    }
-    if ($Connected -or ($Output -match 'Connected')) {
-        $stats = Get-VpnSessionStats
-        $server = Resolve-VpnStatusServer -Stats $stats -FallbackServer $ExpectedServer
-        if ($server) {
-            Write-Host "[OK] VPN connected: $server" -ForegroundColor Green
-        } else {
-            Write-Host "[OK] VPN connected" -ForegroundColor Green
         }
         return $true
     }
@@ -2821,7 +2811,6 @@ function Stop-VpnCliForFailureAndDrain {
 function Complete-VpnConnectResult {
     param(
         [string]$Output,
-        [bool]$Connected,
         [bool]$ShowCliOutput,
         [switch]$PushPath,
         [string[]]$DiagnosticMaskValues = @(),
@@ -2845,8 +2834,7 @@ function Complete-VpnConnectResult {
         Write-VpnDiagnosticLogHint
         return @{ Connected = $false; CertAccepted = $false; AuthFailed = $true }
     }
-    if (Test-VpnConnectedByIp) { $Connected = $true }
-    $Connected = Write-VpnConnectResult -Connected $Connected -Output $Output -ShowCliOutput $ShowCliOutput -ExpectedServer $ExpectedServer
+    $Connected = Write-VpnConnectResult -Output $Output -ShowCliOutput $ShowCliOutput -ExpectedServer $ExpectedServer
     if (-not $Connected) {
         if ($PushPath) {
             Write-DuoPromptDiagnostics -Text $Output -MaskValues $DiagnosticMaskValues
@@ -2863,7 +2851,6 @@ function Complete-VpnConnectResult {
 function Complete-VpnConnectTimed {
     param(
         $Session,
-        [bool]$Connected,
         [bool]$ShowCliOutput,
         [int]$ReadSeconds = 15,
         [switch]$PushPath,
@@ -2872,7 +2859,7 @@ function Complete-VpnConnectTimed {
     )
     Read-VpnCliOutputFinal -Session $Session -MaxSeconds $ReadSeconds
     $output = Get-VpnSessionText -Session $Session
-    $result = Complete-VpnConnectResult -Output $output -Connected $Connected -ShowCliOutput $ShowCliOutput -PushPath:$PushPath -DiagnosticMaskValues $DiagnosticMaskValues -ExpectedServer $ExpectedServer
+    $result = Complete-VpnConnectResult -Output $output -ShowCliOutput $ShowCliOutput -PushPath:$PushPath -DiagnosticMaskValues $DiagnosticMaskValues -ExpectedServer $ExpectedServer
     if (-not $result.Connected) {
         Stop-VpnCliForFailureAndDrain -Session $Session
         $output = Get-VpnSessionText -Session $Session
@@ -2922,9 +2909,7 @@ function Invoke-VpnConnectCmdPipe {
     $pipeResult = Invoke-VpnCliStreamPipe -ConnectAddr $ConnectAddr -GroupSel $groupSel -Username $Cred.Username `
         -Password $Cred.Password -DuoInput $duoInput -EffectiveDuo $EffectiveDuo -ShowCliOutput $ShowCliOutput `
         -PollTunnelMs 300 -MaxWaitSeconds $maxWaitSeconds -StepCallback $stepCallback
-    $connected = [bool]$pipeResult.ConnectedEarly
-    if (-not $connected) { $connected = (Test-VpnConnectedByIp) }
-    return Complete-VpnConnectResult -Output $pipeResult.Output -Connected $connected -ShowCliOutput $ShowCliOutput -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues -ExpectedServer $Cred.Server
+    return Complete-VpnConnectResult -Output $pipeResult.Output -ShowCliOutput $ShowCliOutput -PushPath:($EffectiveDuo -eq "push") -DiagnosticMaskValues $diagnosticMaskValues -ExpectedServer $Cred.Server
 }
 
 function Invoke-VpnConnectTimed {

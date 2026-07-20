@@ -441,6 +441,10 @@ try {
         }
     }
     Assert-True (Test-VpnConnectedForStatus) "Status reports connected when server matches a profile"
+    function Get-VpnTunnelAddress {
+        return $null
+    }
+    Assert-True (-not (Test-VpnConnectedForStatus)) "Status rejects stale matching vpncli stats without a tunnel adapter"
     Assert-Equal (Resolve-VpnStatusServer -Stats @{ Server = "vpn.other.org" } -FallbackServer "portal.dukekunshan.edu.cn") "portal.dukekunshan.edu.cn" "Status server display falls back to the current profile when stats server is foreign"
 } finally {
     $ConfigDir = $origStatusConfigDir
@@ -536,7 +540,7 @@ function Get-VpnSessionStats {
 }
 function Get-VpnTunnelAddress { return $null }
 Assert-True (Test-VpnSessionConnected) "Session-connected fallback recognizes Connected state"
-Assert-True (Test-VpnConnectedByIp) "Connected test falls back to vpncli stats state"
+Assert-True (-not (Test-VpnConnectedByIp)) "Connected test rejects stale vpncli stats without a tunnel adapter"
 
 function Get-VpnSessionStats {
     return @{
@@ -663,7 +667,7 @@ Assert-Match $scriptText 'Start-Sleep -Milliseconds 500' "MFA pre-wait uses 500m
 Assert-Match $scriptText 'MenuWaitSeconds = 1' "Group menu wait defaults to 1s"
 Assert-Match $scriptText 'function Wait-ForVpnGroupMenuOptions[\s\S]*WaitSeconds = 1' "Wait-ForVpnGroupMenuOptions defaults to 1s"
 Assert-Match $scriptText "StepLabel 'exit-on-tunnel'" "Tunnel UP sends exit to vpncli before read_output"
-Assert-Match $scriptText 'Complete-VpnConnectResult[\s\S]*-Connected \$connected' "Pipe success path completes with the detected tunnel state"
+Assert-Match $scriptText 'Complete-VpnConnectResult -Output \$pipeResult\.Output -ShowCliOutput' "Pipe success path finalizes from the verified tunnel state"
 Assert-Match $scriptText 'function Write-VpnDiagnosticLogLine' "Connect progress has a line-oriented diagnostic log writer"
 Assert-Match $scriptText '\$stepCallback[\s\S]*Write-VpnDiagnosticLogLine \$msg' "Connect step callback writes progress to the diagnostic log"
 Assert-True ($scriptText -notmatch '\$stepCallback[\s\S]{0,150}Write-Host') "Connect step callback does not print progress to the console"
@@ -687,6 +691,7 @@ Assert-Match $scriptText 'Cisco log diagnostics' "PowerShell script prints Cisco
 Assert-True ($scriptText -notmatch "Please tap 'Approve' on your DUO mobile push") "PowerShell script no longer prints duplicate push approval reminder"
 Assert-Match $scriptText 'function Resolve-VpnStatusServer' "PowerShell script defines shared status-server resolver"
 Assert-Match $scriptText '\[OK\] VPN connected: \$server' "vpn-status / connect success include resolved server in success text"
+Assert-Match $scriptText 'function Test-VpnConnectedByIp \{\s*# vpncli stats[\s\S]*?return \[bool\]\(Get-VpnTunnelAddress\)\s*\}' "Connect success requires a live tunnel adapter"
 
 # Connect timing profiler (mirror mode)
 $timingScriptPath = Join-Path $PSScriptRoot "Measure-VpnConnectTiming.ps1"
@@ -724,6 +729,8 @@ Assert-Match $guiScript 'delay_ms=1500' "GUI connected-stats refresh shortened t
 Assert-Match $guiScript 'poll_seconds = 90 if extended_poll else 3' "GUI Stage 2 default poll is 3s (90s when Cisco downloading)"
 Assert-Match $guiScript '_poll_vpn_ip\(max_seconds=poll_seconds, interval=0\.5\)' "GUI Stage 2 VPN IP polling uses configurable timeout with 0.5s interval"
 Assert-Match $guiScript 'Stage 2 extended to .*Cisco is still downloading/updating components' "GUI extends Stage 2 when Cisco downloader is still running"
+Assert-Match $guiScript 'final_state = "CONNECTED" if ip else "FAILED"' "GUI only reports connect success after tunnel IP verification"
+Assert-Match $guiScript 'tunnel_ip = self\._query_vpn_ip\(\)\s*if not tunnel_ip:\s*return False' "GUI status rejects stale vpncli stats without a tunnel IP"
 Assert-Match $guiScript 'status_text = f"Connected: \{server\}" if server else "Connected"' "GUI connected status includes resolved server"
 Assert-Match $guiScript 'status_text = f"Disconnected: \{status_server\}" if status_server else "Disconnected"' "GUI disconnected status includes selected profile server"
 Assert-Match $guiScript 'def _resolve_status_server' "GUI defines shared status-server resolver for status labels"

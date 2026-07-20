@@ -1674,17 +1674,12 @@ $elapsed = [Math]::Min($elapsed, {SESSION_LIMIT_SECONDS})
     def _is_connected_for_status(self, stats=None):
         stats = stats or {}
         server = str(stats.get("server") or "").strip()
-        state = str(stats.get("state") or "")
-        client_ip = str(stats.get("client_ip") or "").strip()
+        tunnel_ip = self._query_vpn_ip()
+        if not tunnel_ip:
+            return False
         cisco_ip = self._query_cisco_tunnel_ip()
         if server and server != "不可用" and self._server_matches_configured_profile(server):
-            if cisco_ip or self._query_vpn_ip():
-                return True
-            if any(token in state for token in ("Connected", "Established", "已连接", "已連線")):
-                return True
-            if client_ip and client_ip not in ("0.0.0.0", ""):
-                return True
-            return False
+            return True
 
         if cisco_ip and self._current_profile_server():
             return True
@@ -1803,32 +1798,29 @@ $elapsed = [Math]::Min($elapsed, {SESSION_LIMIT_SECONDS})
                     )
 
                 if is_connect:
-                    if result_marker != "CONNECTED":
-                        self.root.after(0, self._log, "[..] Stage 2: polling VPN IP after process exit")
-                        extended_poll = any(keyword in output for keyword in [
-                            "Downloader is performing update checks",
-                            "downloader is performing update checks",
-                            "Downloading Cisco Secure Client",
-                            "Downloading Cisco Secure Client VPN Profile",
-                            "下载",
-                            "组件",
-                            "update checks",
-                        ])
-                        poll_seconds = 90 if extended_poll else 3
-                        if extended_poll:
-                            self.root.after(0, self._log, f"[..] Stage 2 extended to {poll_seconds}s because Cisco is still downloading/updating components")
-                        ip = self._poll_vpn_ip(max_seconds=poll_seconds, interval=0.5)
-                    else:
-                        ip = self._query_vpn_ip()
+                    self.root.after(0, self._log, "[..] Stage 2: verifying VPN tunnel IP after process exit")
+                    extended_poll = any(keyword in output for keyword in [
+                        "Downloader is performing update checks",
+                        "downloader is performing update checks",
+                        "Downloading Cisco Secure Client",
+                        "Downloading Cisco Secure Client VPN Profile",
+                        "下载",
+                        "组件",
+                        "update checks",
+                    ])
+                    poll_seconds = 90 if extended_poll else 3
+                    if extended_poll:
+                        self.root.after(0, self._log, f"[..] Stage 2 extended to {poll_seconds}s because Cisco is still downloading/updating components")
+                    ip = self._poll_vpn_ip(max_seconds=poll_seconds, interval=0.5)
                     if ip:
                         self.root.after(0, self._log, f"[OK] Stage 2 detected VPN IP: {ip}")
                     else:
                         self.root.after(0, self._log, "[!!] Stage 2 found no VPN tunnel IP")
 
                 final_state = result_marker or "FAILED"
-                if is_connect and ip:
-                    final_state = "CONNECTED"
-                elif timed_out:
+                if is_connect:
+                    final_state = "CONNECTED" if ip else "FAILED"
+                if timed_out:
                     final_state = "TIMEOUT"
 
                 total_elapsed = self._format_elapsed(time.time() - start_ts)
