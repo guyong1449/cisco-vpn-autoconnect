@@ -1,0 +1,33 @@
+name: macOS build and tests
+
+on:
+  push:
+    paths:
+      - 'macos/**'
+      - '.github/workflows/macos.yml'
+  pull_request:
+    paths:
+      - 'macos/**'
+      - '.github/workflows/macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test prompt engine and simulated Cisco process
+        run: swift test --package-path macos
+      - name: Build and validate native app bundle
+        run: |
+          bash macos/build-app.sh
+          /usr/bin/codesign --verify --strict "macos/dist/CSO Connect.app"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "macos/dist/CSO Connect.app" macos/dist/CSOConnect-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CSOConnect-macOS
+          path: macos/dist/CSOConnect-macOS.zip

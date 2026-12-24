@@ -1,5 +1,9 @@
 # Cisco VPN AutoConnect
 
+**macOS:** [CSO Connect — native menu-bar edition](macos/README.md). The instructions below describe the existing Windows edition.
+
+**Mac 版：** [CSO Connect 原生菜单栏应用](macos/README.md)。下文为原 Windows 版本说明。
+
 > **[English](#english)** | **[中文](#中文)**
 
 ---
@@ -11,7 +15,7 @@
 Cisco Secure Client auto-connect tool with DUO 2FA, multi-profile management, a GUI, and a command line.
 User configuration is encrypted with Windows DPAPI.
 
-> **Windows only.**
+> **Windows edition only.**
 > Run commands in **PowerShell** or **CMD**.
 > The GUI is supported by Python while
 > connect, disconnect, and config still go through the PowerShell core script.
@@ -324,7 +328,7 @@ cisco-vpn-autoconnect/
 Cisco Secure Client 自动连接工具，支持 DUO 2FA、多配置管理、GUI 和命令行。
 用户配置通过 Windows DPAPI 加密存储。
 
-> 仅适用于 **Windows**，
+> 以下安装与命令仅适用于 **Windows**，
 > 命令行请在 **PowerShell** 或 **CMD** 里执行。
 > GUI 是 Python 图形界面，
 > 连接、断开和配置仍由 PowerShell 核心脚本完成。
