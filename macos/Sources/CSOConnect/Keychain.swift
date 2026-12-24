@@ -45,7 +45,7 @@ enum PasswordStore {
         if status == errSecSuccess { return }
         guard status == errSecItemNotFound else { throw KeychainError.operation(status) }
         var item = key
-        item[kSecAttrLabel as String] = "CSO Connect – \(profile.name)"
+        item[kSecAttrLabel as String] = "Cisco Auto Connect – \(profile.name)"
         item[kSecValueData as String] = data
         let result = SecItemAdd(item as CFDictionary, nil)
         guard result == errSecSuccess else { throw KeychainError.operation(result) }

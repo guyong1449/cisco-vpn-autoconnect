@@ -1,8 +1,8 @@
 # Cisco VPN AutoConnect
 
-**macOS:** [CSO Connect — native menu-bar edition](macos/README.md). The instructions below describe the existing Windows edition.
+**macOS:** [Cisco Auto Connect — native menu-bar edition](macos/README.md). The instructions below describe the existing Windows edition.
 
-**Mac 版：** [CSO Connect 原生菜单栏应用](macos/README.md)。下文为原 Windows 版本说明。
+**Mac 版：** [Cisco Auto Connect 原生菜单栏应用](macos/README.md)。下文为原 Windows 版本说明。
 
 > **[English](#english)** | **[中文](#中文)**
 

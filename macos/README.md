@@ -1,4 +1,4 @@
-# CSO Connect for macOS
+# Cisco Auto Connect for macOS
 
 Native menu-bar companion to Cisco Secure Client. It keeps the Windows implementation and configuration completely separate. Requires macOS 13+ and Cisco Secure Client (VPN module), installed through your institution.
 
@@ -10,7 +10,7 @@ Install Apple's Command Line Tools if Swift is not present: `xcode-select --inst
 bash macos/build-app.sh --install
 ```
 
-The script builds for the Mac's native architecture, validates the app signature and installs **CSO Connect.app** into `~/Applications`. It opens the app. Its lock/shield icon appears at the right of the macOS menu bar (not in the Dock). To launch it later, open Applications in your home folder or Spotlight-search CSO Connect. To build without installing, run `bash macos/build-app.sh`; the output is in `macos/dist`. The build is ad-hoc signed for local use, not distributed as a notarized Cisco client.
+The script builds for the Mac's native architecture, validates the app signature and installs **Cisco Auto Connect.app** into `~/Applications`. It opens the app. Its lock/shield icon appears at the right of the macOS menu bar (not in the Dock). To launch it later, open Applications in your home folder or Spotlight-search Cisco Auto Connect. To build without installing, run `bash macos/build-app.sh`; the output is in `macos/dist`. The build is ad-hoc signed for local use, not distributed as a notarized Cisco client. An existing CSO Connect or Cisco Auto Connect bundle with the same application identifier is retained as a hidden backup during replacement. The login Keychain identity and preferences are preserved; quit the menu-bar companion before updating (the VPN tunnel may remain connected).
 
 ## Connect
 
@@ -43,7 +43,7 @@ bash macos/build-app.sh
 
 这是同一仓库的 Mac 原生菜单栏应用，Windows 版本不受影响。
 
-- 安装：运行 `bash macos/build-app.sh --install`（仅需 Command Line Tools；运行完整单元测试则需要含 XCTest 的 Xcode 工具链）；应用位于 `~/Applications/CSO Connect.app`，右上角菜单栏显示锁盾图标。
+- 安装：运行 `bash macos/build-app.sh --install`（仅需 Command Line Tools；运行完整单元测试则需要含 XCTest 的 Xcode 工具链）；应用位于 `~/Applications/Cisco Auto Connect.app`，右上角菜单栏显示锁盾图标。
 - 首次使用：选择 DKU 或 Duke，编辑对应 VPN 分组、NetID、密码后保存。密码只存入 macOS 登录钥匙串。若只有一个 Duo Push 设备，不必填设备序号；多个设备时按 Cisco 实际菜单填写。
 - 日常使用：点 Connect · Duo Push，然后在手机 Duo 中批准。软件从 Cisco 状态确认连接；断开需点击 Disconnect，而非退出本工具。
 - 安全检查：服务器证书异常不会自动接受；机构要求展示的使用条款需本人确认，浏览器登录等不支持的认证会提示转入 Cisco 官方客户端。不自动重试 Duo，也不复制 Windows 配置或保存 TOTP 密钥。

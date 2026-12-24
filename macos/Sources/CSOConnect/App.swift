@@ -10,8 +10,8 @@ struct CSOConnectApp: App {
         MenuBarExtra {
             MainPanel(model: model)
         } label: {
-            Label("CSO", systemImage: model.symbol)
-                .accessibilityLabel("CSO Connect, \(model.statusTitle)")
+            Label("Cisco Auto Connect", systemImage: model.symbol)
+                .accessibilityLabel("Cisco Auto Connect, \(model.statusTitle)")
         }
         .menuBarExtraStyle(.window)
     }
@@ -46,7 +46,7 @@ struct MainPanel: View {
                         .foregroundStyle(model.statusColor)
                         .frame(width: 34)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("CSO Connect").font(.headline)
+                        Text("Cisco Auto Connect").font(.headline)
                         Text(model.statusTitle)
                             .font(.subheadline).foregroundStyle(model.statusColor)
                     }

@@ -25,9 +25,9 @@ jobs:
       - name: Build and validate native app bundle
         run: |
           bash macos/build-app.sh
-          /usr/bin/codesign --verify --strict "macos/dist/CSO Connect.app"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "macos/dist/CSO Connect.app" macos/dist/CSOConnect-macOS.zip
+          /usr/bin/codesign --verify --strict "macos/dist/Cisco Auto Connect.app"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "macos/dist/Cisco Auto Connect.app" macos/dist/CiscoAutoConnect-macOS.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: CSOConnect-macOS
-          path: macos/dist/CSOConnect-macOS.zip
+          name: CiscoAutoConnect-macOS
+          path: macos/dist/CiscoAutoConnect-macOS.zip

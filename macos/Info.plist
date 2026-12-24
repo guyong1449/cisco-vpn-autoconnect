@@ -7,9 +7,9 @@
     <key>CFBundleExecutable</key>
     <string>CSOConnect</string>
     <key>CFBundleName</key>
-    <string>CSO Connect</string>
+    <string>Cisco Auto Connect</string>
     <key>CFBundleDisplayName</key>
-    <string>CSO Connect</string>
+    <string>Cisco Auto Connect</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
