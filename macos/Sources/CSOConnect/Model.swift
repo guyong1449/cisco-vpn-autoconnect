@@ -19,14 +19,16 @@ final class VPNModel: ObservableObject {
 
     init() {
         let prefs = UserDefaults.standard
+        let loaded: [Profile]
         if let data = prefs.data(forKey: "profiles"),
            let saved = try? JSONDecoder().decode([Profile].self, from: data), !saved.isEmpty {
-            profiles = saved
+            loaded = saved
         } else {
-            profiles = Profile.defaults
+            loaded = Profile.defaults
         }
         let stored = prefs.string(forKey: "activeProfile").flatMap(UUID.init(uuidString:))
-        selection = profiles.first(where: { $0.id == stored })?.id ?? profiles[0].id
+        profiles = loaded
+        selection = loaded.first(where: { $0.id == stored })?.id ?? loaded[0].id
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
