@@ -4,7 +4,7 @@ Native menu-bar companion to Cisco Secure Client. It keeps the Windows implement
 
 ## Install
 
-Install Apple's Command Line Tools if Swift is not present: `xcode-select --install`. Then from the repository:
+Install Apple's Command Line Tools if Swift is not present: `xcode-select --install`. A full Xcode installation is not required for the production build. Then from the repository:
 
 ```sh
 bash macos/build-app.sh --install
@@ -28,6 +28,8 @@ Non-secret profile settings are stored in macOS preferences. Removing a profile 
 
 ## Tests and architecture
 
+`swift test` requires an Xcode toolchain that includes XCTest. Some Command Line Tools-only installations can build the application but omit XCTest; use the native macOS GitHub Actions workflow for the full test suite in that case.
+
 ```sh
 swift test --package-path macos
 bash macos/build-app.sh
@@ -41,7 +43,7 @@ bash macos/build-app.sh
 
 这是同一仓库的 Mac 原生菜单栏应用，Windows 版本不受影响。
 
-- 安装：运行 `bash macos/build-app.sh --install`；应用位于 `~/Applications/CSO Connect.app`，右上角菜单栏显示锁盾图标。
+- 安装：运行 `bash macos/build-app.sh --install`（仅需 Command Line Tools；运行完整单元测试则需要含 XCTest 的 Xcode 工具链）；应用位于 `~/Applications/CSO Connect.app`，右上角菜单栏显示锁盾图标。
 - 首次使用：选择 DKU 或 Duke，编辑对应 VPN 分组、NetID、密码后保存。密码只存入 macOS 登录钥匙串。若只有一个 Duo Push 设备，不必填设备序号；多个设备时按 Cisco 实际菜单填写。
 - 日常使用：点 Connect · Duo Push，然后在手机 Duo 中批准。软件从 Cisco 状态确认连接；断开需点击 Disconnect，而非退出本工具。
 - 安全检查：服务器证书异常不会自动接受；机构要求展示的使用条款需本人确认，浏览器登录等不支持的认证会提示转入 Cisco 官方客户端。不自动重试 Duo，也不复制 Windows 配置或保存 TOTP 密钥。
